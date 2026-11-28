@@ -82,3 +82,6 @@ Thumbs.db
 /[a-z][a-z][0-9]
 /[a-z][a-z][0-9].txt
 
+
+# graphify's knowledge graph (regenerate with: graphify update .)
+/graphify-out/

@@ -11,6 +11,9 @@
 //! card is never idle. Nothing is sent once no submission has gone out for
 //! a quarter of a second (a title that stands still; not a menu, which goes on
 //! drawing: the system's counter shows the compute queue at 100 % there too).
+//!
+//! The switch flips mid-run with `VICTORY_AB=<seconds>,VICTORY_CARD_AWAKE`
+//! (diagnostics only, see [`awake_now`]).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,8 +49,26 @@ fn now_ms() -> u64 {
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn wanted() -> bool {
+    if !awake_now() {
+        return false;
+    }
     let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
     last != 0 && now + 1 < last + QUIET_MS && (mode() != Mode::ByTurns || now / TURN_MS % 2 == 1)
+}
+
+/// Whether the card is to be kept busy now: the switch's own variable, or the
+/// A/B switch of that name (`VICTORY_AB=<seconds>,VICTORY_CARD_AWAKE`,
+/// diagnostics only), so that one run measures both sides of it in the same
+/// scene: the world's card time per frame comes in two modes, about 50 ms and
+/// about 100 ms, at the same draw counts (`log-fg`, release, 4,700 draws a
+/// frame), and whether the awake thread's dispatches are what makes the slow
+/// ones slow is one flip away.
+fn awake_now() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_AWAKE") {
+        return on;
+    }
+    mode() != Mode::Off
 }
 
 /// With `VICTORY_CARD_AWAKE=turns`: this long on, this long off.
@@ -72,7 +93,15 @@ fn mode() -> Mode {
 
 /// A submission of the title's goes to `device`'s drawing queue.
 pub(super) fn sent(device: &ID3D12Device) {
-    if mode() == Mode::Off {
+    // The thread is started whichever way the switch stands: it sleeps while
+    // it is off, and an A/B that begins with it off has to be able to turn it
+    // on later in the run, which a start only on the on side would not allow.
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        // Runs as long as the process does.
+        std::mem::forget(start(device, wanted));
+    });
+    if !awake_now() {
         return;
     }
     let now = now_ms();
@@ -80,11 +109,6 @@ pub(super) fn sent(device: &ID3D12Device) {
     if mode() == Mode::ByTurns && before.saturating_sub(1) / TURN_MS != now / TURN_MS {
         tracing::info!(on = now / TURN_MS % 2 == 1, "the card is kept awake, by turns");
     }
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        // Runs as long as the process does.
-        std::mem::forget(start(device, wanted));
-    });
 }
 
 /// The thread that keeps the card busy; it ends when this is dropped.

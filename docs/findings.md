@@ -2077,3 +2077,51 @@ draws is in the band of `card1`'s world phases, and the card merge's own work is
 1.93 + 5.84 = 7.77 ms of thread time against `card1`'s 12.35 + 19.65. The gate
 (`b6af6ee3`) stays, `VICTORY_WIDE_MERGE` stays on by default, and the question
 of what the 1.9x on eight threads actually is stays **open**.
+
+## `awake` -- the awake thread is not what makes the card slow (cleared)
+
+`VICTORY_AB=12,VICTORY_CARD_AWAKE`, 200 s, diag, 16 phases, world from phase 6.
+The bits alternate properly and the thread does start on the on phases, so the
+flip is real (`host/awake.rs`, `awake_now()`; `sent()` now spawns the thread
+whichever way the switch stands -- before this an A/B that began off could
+never have turned it on, and the run would have measured nothing).
+
+| phase | awake | frames | mean ms | median ms | draws |
+|---|---|---|---|---|---|
+| 6 | off | 31 | 361.3 | 324.4 | 4,103 |
+| 7 | on | 53 | 211.3 | 146.9 | 1,904 |
+| 8 | off | 67 | 165.0 | 142.6 | 1,332 |
+| 9 | on | 93 | 119.9 | 97.0 | 935 |
+| 10 | off | 85 | 130.1 | 90.5 | 514 |
+| 11 | on | 82 | 134.9 | 137.0 | 1,140 |
+| 12 | off | 77 | 144.5 | 140.0 | 1,446 |
+| 13 | on | 79 | 140.2 | 137.8 | 1,384 |
+| 14 | off | 60 | 185.1 | 142.0 | 1,393 |
+| 15 | on | 72 | 154.1 | 147.1 | 1,778 |
+
+Phases 6 and 7 are the world streaming in (4,103 draws against 1,904) and are a
+transition, not a comparison. Over phases 8-15:
+
+- **means** 156.2 ms off, 137.3 ms on -- 18.9 ms in the awake thread's favour.
+- **medians** 128.8 ms off, 129.7 ms on -- 0.9 ms apart.
+
+The means differ because phase 14 carries a hitch (p90 355.1 ms) and phase 8
+starts mid-load. The medians are the honest number: **the awake thread changes
+the frame by less than a millisecond either way**, and it does so with 1,309
+draws a frame on the on phases against 1,171 on the off ones -- it was given
+more work and still came out level.
+
+**Cleared.** The compute dispatches on the second queue are not what puts the
+card into its 100 ms mode. `VICTORY_CARD_AWAKE` stays off by default: it is not
+a win, and it is not a cost.
+
+The next suspect for the two modes is residency and eviction. Late in the run
+the card's own budget is 14,061 MB with 12,215 MB in use, and the PC's shared
+with it 15,577 MB with 6,144 MB in use. A frame that evicts and re-uploads a
+resident resource costs what the slow mode costs, and it would do so at the
+same draw count.
+
+Also from this run: the gpu histogram in the world is a smear, not two peaks --
+10 frames at 60-79 ms, 4 at 80-99, 2 at 100-119, 2 at 40-59, 1 at 180-199. The
+clean 50/96 split in `log-fg` was a release-build reading; diag does not show
+it as sharply, so any further work on the modes wants `-Profile release`.

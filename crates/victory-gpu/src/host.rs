@@ -9022,15 +9022,43 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
+                // A number to a free thread, not a job to each copy. A range
+                // wider than `PIECE` is cut into pieces first: `wide_each`
+                // hands out one job per entry, so a district streaming in --
+                // a handful of very wide ranges, 11.4 GB in one frame (`wm1`)
+                // -- went down one thread and stalled the frame for seconds,
+                // and frame generation turns a stall that long into a second
+                // of generated rubbish. The pieces of one copy write disjoint
+                // bytes of it, which is all `update` asks.
+                const PIECE: usize = 4 << 20;
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                let count = refreshes.len();
+                let threads = crate::shadow::wide_threads();
+                let mut jobs: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> =
+                    Vec::with_capacity(count);
+                for (shadow, from, to) in refreshes {
+                    if (count > FEW || beside) && shadow.nothing_new(from, to - from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                        continue;
                     }
+                    // With enough ranges already the pool is fed; cutting one
+                    // of them only costs the queue.
+                    let len = to - from;
+                    if len <= PIECE || count >= threads * 2 {
+                        jobs.push((shadow, from, to));
+                        continue;
+                    }
+                    let step = len.div_ceil(len.div_ceil(PIECE));
+                    let mut at = from;
+                    while at < to {
+                        let end = (at + step).min(to);
+                        jobs.push((shadow.clone(), at, end));
+                        at = end;
+                    }
+                }
+                crate::shadow::wide_each(jobs.len(), move |i| {
+                    let (shadow, from, to) = &jobs[i];
                     Self::update(shadow, *from, *to);
                 });
             } else {

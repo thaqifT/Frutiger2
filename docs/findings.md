@@ -2159,3 +2159,29 @@ and `VICTORY_FLUSH_WIDE` on by default both stay.
 Two nulls in a row (this and `awake`) say the same thing: the shape of the
 preparing is not where the 22 ms between 155 and 133 lives. The next work wants
 the card's two modes measured on `-Profile release`, not more of prep.
+
+## `pc1` -- a wide refresh is cut, so it cannot go down one thread
+
+`wide_each` hands out one job per range. A range wider than 4 MiB is now cut
+into pieces of at most 4 MiB (only while the pool would otherwise be starved,
+`count < wide_threads * 2`) and the pieces go out as separate jobs. The pieces
+of one copy write disjoint bytes of it, which is all `Shadow::update` asks: it
+is `&self`, writes only inside `[from, to)`, and takes `pending`'s lock only to
+read it.
+
+The reason to do it: a district streaming in is 11.4 GB in one frame (`wm1`),
+and with the pool fed one range per thread, one wide range leaves seven threads
+idle. `wm1` recorded hitches of 450.0, 915.9 and 1,698.1 ms; frame generation
+turns a stall that long into a second of generated rubbish, which is the
+playability defect killywilly reported.
+
+**Not attributed.** `pc1` (200 s, diag, no A/B) shows 23 world frames at a mean
+207.1 ms and one frame over 400 ms -- 662.2 ms at 708 draws -- against `wm1`'s
+three. Different run, different district, sparse frame lines (36 in the whole
+run): the change is kept because it is correct and costs a `Vec`, not because
+this run proves it.
+
+The honest note: `wm1`'s 9,852 refreshes over 11.4 GB average 1.16 MB, so most
+of that stall was many small ranges with the pool already fed, not a few huge
+ones. This closes the "one huge range, one thread" hole; it does not explain the
+streaming stall.

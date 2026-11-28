@@ -2365,7 +2365,18 @@ static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atom
 /// the kernel. A piece is its own bytes of its copy and of title memory,
 /// so eight threads take an eighth of them each. (Not with [`relay`], whose
 /// landings do not come here: `crate::land` has threads of its own.)
+///
+/// Worth re-asking now that the merge is cheap: the note below measured the
+/// eight threads against the one *before* `card_merge_bytes` (AVX2, and no
+/// `title.clone()` a piece), and every piece's put takes `watch`'s guards
+/// once -- `27.7 ms waiting for the guards` a frame on all threads (`card1`),
+/// which eight contenders pay and one does not. A/B-able in one run with
+/// `VICTORY_AB=<s>,VICTORY_WIDE_MERGE`.
 fn wide_merge() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WIDE_MERGE") {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     // On by default; `VICTORY_WIDE_MERGE=0` turns it off. It was opt-in until
     // it was measured: cb5 (serial) 440 pieces in 11.0 ms, 671 in 23.6, 859 in

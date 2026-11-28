@@ -2039,7 +2039,41 @@ pieces, the same 0.3-0.5 ms the back merge was worth. The allocation and the
 
 Subtracting the shadow path's own merge and store from `card1`'s columns gives
 the card's copies **7.1 ms merging and 18.1 ms storing, 25.2 ms of thread time
-for about 13.0 ms of wall -- 1.9x on eight threads.** That is the `GUARDS` lock
-in `watch::landing`, not the arithmetic: eight threads taking one global mutex
-once a piece. It is the next lever, and it is the one thing in this tree that
-has been left alone on purpose.
+for about 13.0 ms of wall -- 1.9x on eight threads.** The `GUARDS` lock in
+`watch::landing` was the first guess -- eight threads taking one global mutex
+once a piece -- and `wm1` was run to settle it. It did not; see below. It stays
+a guess.
+
+### The eight-thread A/B did not land, and the phase length is why
+
+`wm1` (diag, 330 s, `VICTORY_AB=40,VICTORY_WIDE_MERGE`), all eight phases:
+
+| phase | `VICTORY_WIDE_MERGE` | frames | mean ms | draws | pieces |
+|---|---|---|---|---|---|
+| 0 | off | 1,167 | 33.5 | 10 | 186 |
+| 1 | on | 690 | 56.6 | 317 | 994 |
+| 2 | off | 185 | 211.1 | 2,754 | 660 |
+| 3 | on | 189 | 207.3 | 1,460 | 545 |
+| 4 | off | 205 | 195.2 | 1,343 | 177 |
+| 5 | on | 718 | 54.3 | 315 | 0 |
+| 6 | off | 1,169 | 33.4 | 162 | 0 |
+| 7 | on | 1,117 | 35.0 | 162 | 0 |
+
+Phases 0, 1 and 5-7 are the menu: 10 to 317 draws at 33-57 ms, which is the
+title's own 30 fps cap. Only 2 and 3 are the world, and they are **2,754 draws
+against 1,460** -- the draw count moved by 1.9x between them, so the pieces
+differ in size as well as in number and neither the frame time nor the
+per-piece cost can be compared. `card1`'s world phases were 3,098 and 4,382
+draws; `wm1`'s are half that.
+
+The cause is the phase length, and it is worth writing down because it will
+catch the next one. At 2.6-5.2 fps a 40 s phase is only 100-200 frames, and the
+world section of a 330 s run is about 80 s long. `VICTORY_AB=40` therefore
+spends most of its phases in the menu. **A world A/B wants `VICTORY_AB=10` or
+`15`**, or a run that opens in the world.
+
+What the run does say is that nothing regressed. Phase 3's 207.3 ms at 1,460
+draws is in the band of `card1`'s world phases, and the card merge's own work is
+1.93 + 5.84 = 7.77 ms of thread time against `card1`'s 12.35 + 19.65. The gate
+(`b6af6ee3`) stays, `VICTORY_WIDE_MERGE` stays on by default, and the question
+of what the 1.9x on eight threads actually is stays **open**.

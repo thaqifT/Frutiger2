@@ -2125,3 +2125,37 @@ Also from this run: the gpu histogram in the world is a smear, not two peaks --
 10 frames at 60-79 ms, 4 at 80-99, 2 at 100-119, 2 at 40-59, 1 at 180-199. The
 clean 50/96 split in `log-fg` was a release-build reading; diag does not show
 it as sharply, so any further work on the modes wants `-Profile release`.
+
+## `flw` -- the wide flush is a wash too (cleared)
+
+`VICTORY_AB=12,VICTORY_FLUSH_WIDE`, 200 s, diag, world from phase 8.
+
+The reason to look: the preparing line reads `refreshes 19.4 in 50 flushes of
+5,012, 4,156 of them known to copy nothing, 4,308 on several threads, 1.1 one
+at a time in 310 before shader writes`. Fifty wide flushes cost 19.4 ms, and
+the 310 serial flushes beside them cost about 1.1 ms -- 390 us a wide flush
+against 3.5 us a serial one. The pool wake and wait looked like the whole bill.
+
+| phase | wide | frames | mean ms | median ms | draws |
+|---|---|---|---|---|---|
+| 8 | off | 98 | 111.8 | 101.0 | 1,153 |
+| 9 | on | 110 | 100.3 | 98.9 | 1,453 |
+| 10 | off | 84 | 135.2 | 96.7 | 531 |
+| 11 | on | 85 | 127.4 | 124.2 | 1,289 |
+| 12 | off | 80 | 138.7 | 134.0 | 1,416 |
+| 13 | on | 79 | 140.4 | 129.7 | 1,348 |
+| 14 | off | 79 | 142.1 | 135.4 | 1,535 |
+| 15 | on | 65 | 169.0 | 147.3 | 1,587 |
+
+Medians 116.8 ms off against 125.0 ms on -- the serial path looks 8 ms better,
+but the on phases carried 1,419 draws a frame against 1,159, and per draw it
+reverses: 0.1008 ms off against 0.0881 ms on. The switch is inside the noise of
+the draw count, which moves more than the switch does.
+
+**Cleared.** With the wide path off, the 4,308 refreshes that had four threads
+go down one, and what the wake saved is what the serial walk cost. `spread = 4`
+and `VICTORY_FLUSH_WIDE` on by default both stay.
+
+Two nulls in a row (this and `awake`) say the same thing: the shape of the
+preparing is not where the 22 ms between 155 and 133 lives. The next work wants
+the card's two modes measured on `-Profile release`, not more of prep.

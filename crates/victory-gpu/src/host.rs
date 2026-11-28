@@ -5423,12 +5423,13 @@ impl Host {
                         let counts = counts.clone();
                         Box::new(move || {
                             let mut title = Vec::new();
+                            let mut was = Vec::new();
                             for (shadow, i, lo, hi, at) in chunk {
                                 // SAFETY: the mapping of the fetched bytes;
                                 // the copy into it has run, and the caller
                                 // waits for this job.
                                 let gpu = unsafe { std::slice::from_raw_parts((fetched + at as usize) as *const u8, hi - lo) };
-                                let merged = shadow.card_merge(lo, gpu, &mut title);
+                                let merged = shadow.card_merge(lo, gpu, &mut title, &mut was);
                                 shadow.walls_merged(gpu.len(), merged);
                                 counts[i].fetch_add(merged, Ordering::Relaxed);
                             }
@@ -5452,11 +5453,12 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 let merging = std::time::Instant::now();
                 let mut title = Vec::new();
+                let mut was = Vec::new();
                 for &(i, lo, hi, at) in &pieces {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run.
                     let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
-                    let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
+                    let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title, &mut was);
                     plan.ranges[i].shadow.walls_merged(gpu.len(), merged);
                     written[i] += merged;
                 }

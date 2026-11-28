@@ -1042,6 +1042,93 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     differs != 0
 }
 
+/// [`card_merge`]'s merge of a stretch: the card's bytes from `gpu` where
+/// they differ from `old` (the CPU's side as it was before the submission)
+/// go into `title` (title memory as read) and into `old`, which takes the
+/// result; `was` takes the title's bytes as read, for [`put_changed`].
+/// Whether `title` changed.
+///
+/// A byte at a time over three slices, with a `title.clone()` a piece, was
+/// 20.8 ms a frame: `BackSyncUs` was 28.5 ms (`merge2`), of which
+/// `back_piece` was 5.8 and its store 1.9 -- the rest was this loop, which
+/// had no timer of its own.
+fn card_merge_bytes(title: &mut [u8], gpu: &[u8], old: &mut [u8], was: &mut [u8]) -> bool {
+    debug_assert!(title.len() == gpu.len() && title.len() == old.len() && title.len() == was.len());
+    if !fast_back_merge() {
+        return card_merge_bytes_scalar(title, gpu, old, was);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the four are of one length.
+        return unsafe { card_merge_bytes_avx2(title, gpu, old, was) };
+    }
+    card_merge_bytes_scalar(title, gpu, old, was)
+}
+
+/// [`card_merge_bytes`] as it was: a byte at a time.
+fn card_merge_bytes_scalar(title: &mut [u8], gpu: &[u8], old: &mut [u8], was: &mut [u8]) -> bool {
+    let mut differs = 0u8;
+    for (((t, g), o), w) in title.iter_mut().zip(gpu).zip(old.iter_mut()).zip(was.iter_mut()) {
+        let wrote = if *g != *o { 0xffu8 } else { 0 };
+        let merged = (*t & !wrote) | (*g & wrote);
+        *w = *t;
+        differs |= merged ^ *t;
+        *t = merged;
+        *o = merged;
+    }
+    differs != 0
+}
+
+/// # Safety
+/// AVX2, and four slices of one length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn card_merge_bytes_avx2(title: &mut [u8], gpu: &[u8], old: &mut [u8], was: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+    let n = title.len();
+    let (t, w) = (title.as_mut_ptr(), was.as_mut_ptr());
+    let (g, o) = (gpu.as_ptr(), old.as_mut_ptr());
+    let ones = _mm256_set1_epi8(-1);
+    let mut any = _mm256_setzero_si256();
+    let mut i = 0;
+    // Four blocks of 32 bytes a pass: the stores are what it waits on.
+    while i + 128 <= n {
+        for k in 0..4 {
+            let at = i + 32 * k;
+            // SAFETY: inside all four slices (`i + 128 <= n`).
+            unsafe {
+                let tv = _mm256_loadu_si256(t.add(at).cast());
+                let gv = _mm256_loadu_si256(g.add(at).cast());
+                let ov = _mm256_loadu_si256(o.add(at).cast());
+                // The card's byte, where it changed one.
+                let wrote = _mm256_andnot_si256(_mm256_cmpeq_epi8(gv, ov), ones);
+                let merged = _mm256_blendv_epi8(tv, gv, wrote);
+                let changed = _mm256_xor_si256(merged, tv);
+                _mm256_storeu_si256(w.add(at).cast(), tv);
+                _mm256_storeu_si256(t.add(at).cast(), merged);
+                _mm256_storeu_si256(o.add(at).cast(), merged);
+                any = _mm256_or_si256(any, changed);
+            }
+        }
+        i += 128;
+    }
+    let mut differs = u8::from(_mm256_testz_si256(any, any) == 0);
+    while i < n {
+        // SAFETY: inside all four slices.
+        unsafe {
+            let (tv, gv, ov) = (*t.add(i), *g.add(i), *o.add(i));
+            let wrote = if gv != ov { 0xffu8 } else { 0 };
+            let merged = (tv & !wrote) | (gv & wrote);
+            *w.add(i) = tv;
+            differs |= merged ^ tv;
+            *t.add(i) = merged;
+            *o.add(i) = merged;
+        }
+        i += 1;
+    }
+    differs != 0
+}
+
 /// `[from, to)` without the ranges of `skip`, in order.
 fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
@@ -1938,6 +2025,7 @@ fn back_piece(
     host: &mut [u8],
     old: &[u8],
     title: &mut Vec<u8>,
+    was: &mut Vec<u8>,
     mask: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
     read: impl FnOnce(usize, &mut [u8]) -> bool,
@@ -1966,18 +2054,15 @@ fn back_piece(
     // data (one cleared a bit of a record the title had already replaced,
     // and copying it back broke the title's object: an access violation
     // through 0xffffffff00000000; PalmVIDev e0b70476, VIctory f39c6c2).
+    // `was` takes the title's bytes as read (the merge's own `title` is the
+    // result, and `put_changed` wants both): it used to be rebuilt here by
+    // `title ^ mask`, a second pass over the stretch and an allocation a
+    // piece.
     mask.clear();
     mask.resize(n, 0);
-    let mut differs = 0u8;
-    for (((t, h), o), m) in title.iter_mut().zip(host.iter_mut()).zip(old).zip(mask.iter_mut()) {
-        let gpu = if (*h != *o) & (*t == *o) { 0xffu8 } else { 0 };
-        let merged = (*t & !gpu) | (*h & gpu);
-        *m = merged ^ *t;
-        differs |= *m;
-        *t = merged;
-        *h = merged;
-    }
-    if differs == 0 {
+    was.clear();
+    was.resize(n, 0);
+    if !back_merge(title, host, old, was, mask) {
         return None;
     }
     let mut i = 0;
@@ -1994,6 +2079,111 @@ fn back_piece(
         }
     }
     Some((first, n))
+}
+
+/// [`back_piece`]'s merge of a stretch: `title` (title memory as read) takes
+/// the card's bytes from `host` where the card changed them and the title
+/// left its byte as it was, `host` takes the result, and `mask` gets the
+/// bytes that changed; whether any did.
+///
+/// The rule, byte by byte: where `host != old` and `title == old`, the card's
+/// byte; else the title's. A byte both changed keeps the title's -- the
+/// shader computed its byte from the copy's older data (one cleared a bit of
+/// a record the title had already replaced, and copying it back broke the
+/// title's object: an access violation through 0xffffffff00000000; PalmVIDev
+/// e0b70476, VIctory f39c6c2).
+///
+/// It was a byte at a time over four slices zipped together, and that was
+/// **19.5 MB a frame in 42 ms -- 0.46 GB/s, the largest single cost on the
+/// submitting thread after the card's own time** (`bulk1`, 984-1,045 pieces).
+/// AVX2 does the same eight bytes a lane.
+fn back_merge(title: &mut [u8], host: &mut [u8], old: &[u8], was: &mut [u8], mask: &mut [u8]) -> bool {
+    debug_assert!(title.len() == host.len() && title.len() == old.len() && title.len() == was.len() && title.len() == mask.len());
+    if !fast_back_merge() {
+        return back_merge_scalar(title, host, old, was, mask);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the five are of one length.
+        return unsafe { back_merge_avx2(title, host, old, was, mask) };
+    }
+    back_merge_scalar(title, host, old, was, mask)
+}
+
+/// [`back_merge`] by AVX2 rather than a byte at a time (`VICTORY_BACK_MERGE=0`
+/// as before; A/B-able in one run with `VICTORY_AB=<s>,VICTORY_BACK_MERGE`).
+fn fast_back_merge() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_BACK_MERGE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BACK_MERGE").is_none_or(|v| v != "0"))
+}
+
+/// [`back_merge`] as it was: a byte at a time.
+fn back_merge_scalar(title: &mut [u8], host: &mut [u8], old: &[u8], was: &mut [u8], mask: &mut [u8]) -> bool {
+    let mut differs = 0u8;
+    for ((((t, h), o), w), m) in title.iter_mut().zip(host.iter_mut()).zip(old).zip(was.iter_mut()).zip(mask.iter_mut()) {
+        let gpu = if (*h != *o) & (*t == *o) { 0xffu8 } else { 0 };
+        let merged = (*t & !gpu) | (*h & gpu);
+        *w = *t;
+        *m = merged ^ *t;
+        differs |= *m;
+        *t = merged;
+        *h = merged;
+    }
+    differs != 0
+}
+
+/// # Safety
+/// AVX2, and five slices of one length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn back_merge_avx2(title: &mut [u8], host: &mut [u8], old: &[u8], was: &mut [u8], mask: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+    let n = title.len();
+    let (t, h, o, w, m) = (title.as_mut_ptr(), host.as_mut_ptr(), old.as_ptr(), was.as_mut_ptr(), mask.as_mut_ptr());
+    let mut any = _mm256_setzero_si256();
+    let mut i = 0;
+    // Four blocks of 32 bytes a pass: the stores are what it waits on.
+    while i + 128 <= n {
+        for k in 0..4 {
+            let at = i + 32 * k;
+            // SAFETY: inside all five slices (`i + 128 <= n`).
+            unsafe {
+                let tv = _mm256_loadu_si256(t.add(at).cast());
+                let hv = _mm256_loadu_si256(h.add(at).cast());
+                let ov = _mm256_loadu_si256(o.add(at).cast());
+                // The card's byte, where it changed one and the title did not.
+                let gpu = _mm256_andnot_si256(_mm256_cmpeq_epi8(hv, ov), _mm256_cmpeq_epi8(tv, ov));
+                let merged = _mm256_blendv_epi8(tv, hv, gpu);
+                let changed = _mm256_xor_si256(merged, tv);
+                _mm256_storeu_si256(w.add(at).cast(), tv);
+                _mm256_storeu_si256(t.add(at).cast(), merged);
+                _mm256_storeu_si256(h.add(at).cast(), merged);
+                _mm256_storeu_si256(m.add(at).cast(), changed);
+                any = _mm256_or_si256(any, changed);
+            }
+        }
+        i += 128;
+    }
+    let mut differs = u8::from(_mm256_testz_si256(any, any) == 0);
+    while i < n {
+        // SAFETY: inside all five slices.
+        unsafe {
+            let (tv, hv, ov) = (*t.add(i), *h.add(i), *o.add(i));
+            let gpu = if hv != ov && tv == ov { 0xffu8 } else { 0 };
+            let merged = (tv & !gpu) | (hv & gpu);
+            *w.add(i) = tv;
+            *m.add(i) = merged ^ tv;
+            differs |= merged ^ tv;
+            *t.add(i) = merged;
+            *h.add(i) = merged;
+        }
+        i += 1;
+    }
+    differs != 0
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
@@ -2433,6 +2623,81 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 mod merge_tests {
     use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_put};
 
+    /// The AVX2 merge and the byte-at-a-time one agree on every byte: the
+    /// card's bytes, the title's, and the bytes both changed (where the
+    /// title's stays), over every length to 300 so the 128-byte body, the
+    /// 32-byte one and the tail are all crossed.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx2_back_merge_is_the_scalar_one() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in 0..300usize {
+            let (mut old, mut title, mut host) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+            for i in 0..n {
+                let o = next() as u8;
+                old[i] = o;
+                // A third of the bytes changed on each side, so a ninth by both.
+                title[i] = if next() % 3 == 0 { next() as u8 } else { o };
+                host[i] = if next() % 3 == 0 { next() as u8 } else { o };
+            }
+            let (mut t1, mut h1, mut m1) = (title.clone(), host.clone(), vec![0u8; n]);
+            let mut w1 = vec![0u8; n];
+            let slow = super::back_merge_scalar(&mut t1, &mut h1, &old, &mut w1, &mut m1);
+            let (mut t2, mut h2, mut m2) = (title.clone(), host, vec![0u8; n]);
+            let mut w2 = vec![0u8; n];
+            // SAFETY: AVX2 was checked above.
+            let fast = unsafe { super::back_merge_avx2(&mut t2, &mut h2, &old, &mut w2, &mut m2) };
+            assert_eq!((slow, &t1, &h1, &w1, &m1), (fast, &t2, &h2, &w2, &m2), "length {n}");
+            // The title's bytes as read are what the put compares against.
+            assert_eq!(&w2[..], &title[..], "length {n}: was is the title's bytes");
+        }
+    }
+
+    /// The card merge's AVX2 body and its byte-at-a-time one agree on every
+    /// byte, and `was` is the title's bytes as read (what `put_changed`
+    /// compares against), over every length to 300 so both the 128-byte and
+    /// the 32-byte body and the tail are crossed.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx2_card_merge_is_the_scalar_one() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in 0..300usize {
+            let (mut gpu, mut old, mut title) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+            for i in 0..n {
+                let o = next() as u8;
+                old[i] = o;
+                // A third of the bytes changed on the card's side.
+                gpu[i] = if next() % 3 == 0 { next() as u8 } else { o };
+                title[i] = next() as u8;
+            }
+            let (mut t1, mut o1, mut w1) = (title.clone(), old.clone(), vec![0u8; n]);
+            let slow = super::card_merge_bytes_scalar(&mut t1, &gpu, &mut o1, &mut w1);
+            let (mut t2, mut o2, mut w2) = (title.clone(), old, vec![0u8; n]);
+            // SAFETY: AVX2 was checked above.
+            let fast = unsafe { super::card_merge_bytes_avx2(&mut t2, &gpu, &mut o2, &mut w2) };
+            assert_eq!((slow, &t1, &o1, &w1), (fast, &t2, &o2, &w2), "length {n}");
+            assert_eq!(&w2[..], &title[..], "length {n}: was is the title's bytes");
+        }
+    }
+
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
     /// the first change to the last, and its scratch holds that stretch and
@@ -2451,14 +2716,14 @@ mod merge_tests {
         }
         let gpu = host.clone();
         let mut scratch = Vec::new();
-        let (mut mask, mut runs) = (Vec::new(), Vec::new());
+        let (mut was, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
         let mut asked = None;
         let read = |first: usize, into: &mut [u8]| {
             asked = Some((first, into.len()));
             into.copy_from_slice(&title_memory[first..first + into.len()]);
             true
         };
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((5, 5)));
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut was, &mut mask, &mut runs, read), Some((5, 5)));
         assert_eq!(asked, Some((5, 5)));
         let mut wanted = title_memory[5..10].to_vec();
         wanted[0] = gpu[5];
@@ -2473,10 +2738,10 @@ mod merge_tests {
 
         // Nothing differs: title memory is not read.
         let mut same = old.clone();
-        assert_eq!(back_piece(&mut same, &old, &mut scratch, &mut mask, &mut runs, |_, _| unreachable!()), None);
+        assert_eq!(back_piece(&mut same, &old, &mut scratch, &mut was, &mut mask, &mut runs, |_, _| unreachable!()), None);
         // Title memory not there: nothing to write, the copy unchanged.
         let mut host = gpu.clone();
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, |_, _| false), None);
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut was, &mut mask, &mut runs, |_, _| false), None);
         assert!(host == gpu);
         // The GPU wrote what the title holds already: nothing to write.
         let mut title_memory = old.clone();
@@ -2487,10 +2752,10 @@ mod merge_tests {
             into.copy_from_slice(&title_memory[first..first + into.len()]);
             true
         };
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), None);
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut was, &mut mask, &mut runs, read), None);
         // A whole piece changed: the scratch grows to it.
         let mut host: Vec<u8> = old.iter().map(|b| !b).collect();
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, |_, into| into.len() == PIECE), Some((0, PIECE)));
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut was, &mut mask, &mut runs, |_, into| into.len() == PIECE), Some((0, PIECE)));
         assert_eq!(scratch.len(), PIECE);
     }
 
@@ -2508,13 +2773,14 @@ mod merge_tests {
         let mut title_memory = old.clone();
         title_memory[3] = 44;
         title_memory[5] = 66; // the title alone
-        let (mut scratch, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut scratch, mut was, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let read = |first: usize, into: &mut [u8]| {
             into.copy_from_slice(&title_memory[first..first + into.len()]);
             true
         };
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((1, 4)));
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut was, &mut mask, &mut runs, read), Some((1, 4)));
         assert_eq!(scratch, [20, 3, 44, 50], "the title's byte where both changed");
+        assert_eq!(was, [2, 3, 44, 5], "the title's bytes as read, for the put");
         assert_eq!(host[1..5], [20, 3, 44, 50], "the copy takes the result");
         assert_eq!(runs, [(0, 1), (3, 1)], "the GPU's bytes only");
     }
@@ -3490,7 +3756,7 @@ impl Shadow {
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut title, mut was, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for (at, n) in differing {
                 // A piece of write-combining title memory stays on the card
                 // (`crate::wc`, fxeless #868): reading it back costs what an
@@ -3504,14 +3770,21 @@ impl Shadow {
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
+                #[cfg(feature = "diagnostics")]
+                let merging = std::time::Instant::now();
+                let Some((first, n)) = back_piece(host, old, &mut title, &mut was, &mut mask, &mut runs, read) else {
                     continue;
                 };
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::BackMergeUs, merging.elapsed().as_micros() as u64);
                 // Title memory as read, beside it with the card's bytes put
                 // in: only the dwords that differ are written.
-                let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
                 if !runs.is_empty() {
+                    #[cfg(feature = "diagnostics")]
+                    let putting = std::time::Instant::now();
                     written += put_changed(start + at + first, &was[..n], &title[..n]);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::BackPutUs, putting.elapsed().as_micros() as u64);
                 }
             }
             // Our write shows as a title write at the copy's next refresh,
@@ -4849,7 +5122,7 @@ impl Shadow {
     /// [`Shadow::copy_back`] puts them; the CPU's side takes the result and
     /// sends it up before the next submission. `title` is scratch memory.
     /// Returns the bytes written to title memory.
-    pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+    pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>, was: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
@@ -4865,23 +5138,25 @@ impl Shadow {
         let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
         title.clear();
         title.resize(n, 0);
+        was.clear();
+        was.resize(n, 0);
         let mut written = 0;
         if crate::host::read_into((start + at) as *const u8, title) {
             // The stretch as read: what the card did not change is the
             // title's, and may have been written again since.
             // As in `copy_back`: the card's byte where it is not what it
             // was before the submission, else the title's.
-            let mut differs = 0u8;
-            let was = title.clone();
-            for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
-                let wrote = if *g != *o { 0xffu8 } else { 0 };
-                let merged = (*t & !wrote) | (*g & wrote);
-                differs |= merged ^ *t;
-                *t = merged;
-                *o = merged;
-            }
-            if differs != 0 {
-                written = put_changed(start + at, &was, title);
+            #[cfg(feature = "diagnostics")]
+            let merging = std::time::Instant::now();
+            let differs = card_merge_bytes(title, gpu, old, was);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::BackCardMergeUs, merging.elapsed().as_micros() as u64);
+            if differs {
+                #[cfg(feature = "diagnostics")]
+                let putting = std::time::Instant::now();
+                written = put_changed(start + at, &was[..], title);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::BackCardPutUs, putting.elapsed().as_micros() as u64);
             }
         } else {
             // Title memory is not mapped there: the copy keeps what the

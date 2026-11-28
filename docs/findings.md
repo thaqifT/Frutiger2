@@ -1952,3 +1952,94 @@ and the lever would be to un-protect a piece's blocks in bulk before storing
 instead of one block at a time. That touches `GUARDS`, which is the one thing
 in this tree that has been left alone on purpose; it needs its own run and its
 own care, not a tail-end change.
+
+### The copy back is not guard faults. It is the card merge, and it had no timer
+
+That guess was wrong, and the tree already knew it. `shadow::put_changed`
+calls `crate::watch::landing(at, len)` first, and `landing` calls
+`watch::writing(at, len)`, which opens **the whole range** in bulk through
+`open`/`open_given`/`unguard` before a single store. A store therefore never
+takes a guard fault of its own, and the `467-597 guard faults a frame` are the
+title's own writes and `merge`, not our puts.
+
+`VICTORY_BULK_OPEN` was built anyway to be sure -- `open_for_store` opening the
+range ahead of `safecopy::put_changed` -- and A/B'd in one run (`bulk1`, diag,
+330 s, `VICTORY_AB=40,VICTORY_BULK_OPEN`):
+
+```
+A/B phase 0 bits 0 on []:                 244 frames, mean 160.0 ms, median 139.1, 1430 draws a frame
+A/B phase 1 bits 1 on [VICTORY_BULK_OPEN]: 171 frames, mean 229.5 ms, median 209.9, 3586 draws a frame
+blocks opened before our own stores per frame:  (no line at all -- the counter never fired)
+```
+
+**Zero blocks.** The switch could not fire because the destination was never
+guarded by the time the put ran. Reverted; the counter went with it.
+
+What the copy back is actually made of, measured by splitting `BackSyncUs`
+(`merge2`, diag, 330 s, `VICTORY_AB=40,VICTORY_BACK_MERGE`, phase 6 world,
+961 pieces):
+
+| part | ms/frame | per piece |
+|---|---|---|
+| `put_ms` = `BackSyncUs` | 28.53 | 29.7 us |
+| of it `back_piece` (merge + the title read) | 5.84 | 6.1 us |
+| of it `put_changed` (the store) | 1.87 | 1.9 us |
+| **unattributed** | **20.8** | **21.6 us** |
+
+The merge was never the 42 ms either. `back_merge` (AVX2 `blendv`, replacing
+the byte-at-a-time four-slice zip) plus the removal of the per-piece
+`title ^ mask` collect that rebuilt `was`:
+
+| phase | merge | store |
+|---|---|---|
+| `merge1` off / on (phase 6 / 7) | 36.06 / 39.4 ms | -- |
+| `merge2` off / on (phase 6 / 7) | 5.84 / 5.50 ms | 1.87 / 1.70 ms |
+
+**0.3-0.5 ms.** Real, proven equivalent byte for byte
+(`the_avx2_back_merge_is_the_scalar_one`, lengths 0..300), and kept -- but it is
+not the cost.
+
+The 20.8 ms is `Shadow::card_merge`, the other half of the copy back: for
+copies in the **card's** memory, `host.rs` fetches the pieces that differ and
+merges them. It ran a scalar three-slice loop and a `title.clone()` **per
+piece**, and it adds to `BackSyncUs` without a timer of its own, which is why
+it read as "putting them back" with nothing to show for it. It is also on
+`wide_run` (8 threads, `VICTORY_WIDE_MERGE` on by default), so 20.8 ms of wall
+is eight threads contending on the watch's guards -- the arithmetic is not the
+whole of it.
+
+Both halves now go through the same AVX2 blend and the same `was` scratch
+(`card_merge_bytes`, `card_merge_bytes_scalar`, `card_merge_bytes_avx2`, gated
+with the rest by `VICTORY_BACK_MERGE`, proven by
+`the_avx2_card_merge_is_the_scalar_one`), and `card_merge`'s merge and store
+are split into `BackMergeUs`/`BackPutUs` like `back_piece`'s, so the frame
+account's three numbers now add up to `putting them back`.
+
+### Measured: the `title.clone()` was the 8 ms, not the merge
+
+`card1` (diag, 330 s, `VICTORY_AB=40,VICTORY_BACK_MERGE`). Phase 6 and phase 7
+are the world at matched draw counts and matched piece counts, against
+`merge2`'s phase 6 from before the change:
+
+| run / phase | pieces | draws | `put_ms` (`BackSyncUs`) | of it merge | of it store |
+|---|---|---|---|---|---|
+| `merge2` 6 -- scalar merge, `title.clone()` a piece | 961 | 3064 | **28.53** | 5.84 | 1.87 |
+| `card1` 6 -- `card_merge_bytes` scalar, no clone | 952 | 3098 | **20.67** | 12.94* | 19.97* |
+| `card1` 7 -- `card_merge_bytes` AVX2, no clone | 998 | 4382 | **20.10** | 12.35* | 19.65* |
+
+\* those two columns now include the card's copies, which run on `wide_run`'s
+threads, so they are thread time and exceed the wall they sit in -- that is
+why `card_merge` now adds to `BackCardMergeUs`/`BackCardPutUs` instead, and the
+frame line prints them apart.
+
+**7.9 ms a frame, from deleting `let was = title.clone()`.** Not from the
+vectorising: AVX2 on the card merge is 20.67 -> 20.10 at 952 against 998
+pieces, the same 0.3-0.5 ms the back merge was worth. The allocation and the
+20 KB copy it did, 952 times a frame, was the cost.
+
+Subtracting the shadow path's own merge and store from `card1`'s columns gives
+the card's copies **7.1 ms merging and 18.1 ms storing, 25.2 ms of thread time
+for about 13.0 ms of wall -- 1.9x on eight threads.** That is the `GUARDS` lock
+in `watch::landing`, not the arithmetic: eight threads taking one global mutex
+once a piece. It is the next lever, and it is the one thing in this tree that
+has been left alone on purpose.

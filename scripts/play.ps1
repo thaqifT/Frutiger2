@@ -6,6 +6,9 @@
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
+# -FrameGen     a borderless window covering the monitor (VICTORY_FULLSCREEN=1), which is
+#               what a frame generator looks at: a windowed title is refused and nothing says so.
+#               Alt+F4 closes it, the title bar went with the frame.
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -13,6 +16,7 @@ param(
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [switch]$FrameGen,
     [hashtable]$More = @{}
 )
 $settings = @{
@@ -29,6 +33,7 @@ if ($Safe) {
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($FrameGen) { $settings.VICTORY_FULLSCREEN = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"

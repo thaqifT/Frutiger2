@@ -2370,3 +2370,62 @@ does the same. Left installed it is pure overhead -- it hooks
 `CreateSwapChainForHwnd`, `Present`, `D3D12CreateDevice`, `HookToCommandList`
 and the AMD extension factory, and tracks RTV/SRV/UAV bindings, for a feature
 that never starts.
+
+## `tail2` -- the stalls are mostly the title not submitting, and the two counts agree
+
+`run2.ps1 -Tag tail2 -Seconds 130 -Profile release`, no env beyond the defaults,
+in the world from about 70 s. 116 `the card's clock per frame` lines, each of
+which splits the frame's dead time into the part where our submitting thread
+was working and the part where the title had submitted nothing at all.
+
+Split at 120 ms of "nothing of ours queued":
+
+| | frames | nothing queued | **ours** | **the title** | waiting for the card | card busy |
+|---|---|---|---|---|---|---|
+| calm (< 120 ms) | 104 | 50.9 ms | 30.3 ms | 20.7 ms | 35.5 ms | 24 % |
+| stall (>= 120 ms) | 12 | 290.0 ms | 96.4 ms | **193.7 ms** | 85.8 ms | 26 % |
+
+The worst eight by dead time:
+
+```
+  840.4 queued    66.7 ours    773.7 title    70.2 card-wait    8% busy
+  527.7 queued    49.7 ours    478.0 title    76.9 card-wait   13% busy
+  339.4 queued   115.4 ours    224.0 title    18.6 card-wait    3% busy
+  262.5 queued    46.7 ours    215.8 title    71.5 card-wait   21% busy
+  251.2 queued    66.2 ours    185.0 title    78.3 card-wait   24% busy
+  216.4 queued   212.2 ours      4.2 title   153.9 card-wait   35% busy
+  215.1 queued   211.0 ours      4.1 title   135.9 card-wait   36% busy
+  196.8 queued    51.2 ours    145.6 title    72.0 card-wait   26% busy
+```
+
+**Two kinds of stall, and they are not the same problem.**
+
+Six of the eight are the title's: 773.7, 478.0, 224.0, 215.8, 185.0 and 145.6
+ms with nothing queued and our submitter idle. The port is not in those frames
+at all -- the title simply does not hand over a command list. That is its own
+CPU work: streaming, decompression, simulation. There is nothing in this tree
+to fix there, and no amount of overlap or batching reaches it.
+
+Two of the eight are ours, and they look different: 216.4 and 215.1 ms queued
+with **212.2 and 211.0 ms of it our submitting thread working** and only 4.2
+and 4.1 ms of title silence. Both at 35--36 % card busy, so the card was not the
+thing holding us up either. Those are the frames worth chasing, and they are
+rare enough (2 of 116) that they need a targeted hunt rather than a general
+change.
+
+### The two independent counts agree
+
+10.3 % of the sampled frames (12 of 116) are stalls of 120 ms or more. The
+OptiScaler present histogram from the `anr` run -- a completely different
+instrument, counting presents rather than frames -- put **9.7 %** of presents
+past 120 ms. Two measurements, different mechanisms, same answer. The tail is
+real and it is about a tenth of the frames.
+
+### What the calm frames say
+
+104 frames: 50.9 ms with nothing queued, of which 30.3 ms is our submitter
+working and 20.7 ms is the title, plus 35.5 ms standing in the card's wait at
+24 % card busy. So even a good frame is 30 ms of our CPU serialised against a
+card that is idle three quarters of the time -- the same structural finding as
+before, unchanged: preparing, the card, and the copy back add up instead of
+overlapping.

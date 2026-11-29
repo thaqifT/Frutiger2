@@ -2185,3 +2185,80 @@ The honest note: `wm1`'s 9,852 refreshes over 11.4 GB average 1.16 MB, so most
 of that stall was many small ranges with the pool already fed, not a few huge
 ones. This closes the "one huge range, one thread" hole; it does not explain the
 streaming stall.
+
+## the crash: the title traps on purpose, tagged "GPU Loc Sig"
+
+`log-fg` (release, 2026-11-29 03:42, `-FrameGen`, MFG at x6) died after 7.5
+minutes:
+
+```
+VIctory: first-chance exception 0xc0000005 at victory-image-b99f876b74d4a77f.dll+0x23cf683
+         (write 0x0: nothing mapped there)
+rax 0x0 rbx 0x0 rcx 0xd0024c348 rdx 0x1 rsi 0xee452ff908 rdi 0x52821f0544
+```
+
+There are no PDBs for the title's images, so the address was resolved by hand
+out of the PE: `.pdata` gives the enclosing `RUNTIME_FUNCTION` as
+**RVA 0x23CF620 .. 0x23CF693**, 115 bytes, and the fault sits 0x63 bytes into
+it. The bytes there are not a stray dereference. The function is:
+
+```
+sub  rsp, 48h
+call 0x2483EA0                       ; no arguments, returns in eax
+lea  rdx, [rsp+28h]
+mov  rcx, 1B5D6844174B453Bh          ; 12 obfuscated bytes
+mov  r8d, 0Ch
+mov  [rdx], rcx
+lea  rcx, [rsp+35h]
+mov  dword [rdx+8], 0FF65664Fh
+mov  byte  [rdx+0Ch], 1
+loop: movzx r9d, byte [rdx]          ; out[i] = in[i] + (12 - i)
+      add   r9d, r8d
+      mov   [rdx+0Dh], r9b
+      inc   rdx
+      dec   r8
+      jnz   loop
+mov  edx, eax
+call 0x2215950                       ; (rcx = the string, edx = the first call's result)
+cmp  byte [rsp+34h], 1
+jne  +0x11
+mov  rax, -0Ch
+loop: mov byte [rax+rax+41h], 0      ; 0x29 .. 0x3F, the null page
+      inc  rax
+      jnz  loop
+mov  dword [0], 4D8BD421h            ; <-- the fault
+add  rsp, 48h
+ret
+```
+
+Decoding the twelve bytes with the loop's own rule gives
+
+```
+47 50 55 20 4C 6F 63 20 53 69 67 00   "GPU Loc Sig"
+```
+
+**The trap is deliberate.** `mov dword ptr [0], imm32` is not something a
+compiler emits by accident: it is a guaranteed access violation, the x64
+equivalent of `int 3` for builds where `int 3` would be swallowed. The function
+has no other exit -- every path reaches it. It builds the tag `GPU Loc Sig`,
+hands it to `0x2215950` with the first call's result, and then crashes on
+purpose so the Breakpad dump carries the tag.
+
+So the 0xc0000005 is a **symptom, not the bug**. The title decided something
+about the GPU was wrong and killed itself. The stack's two return addresses,
+`+0x2215c35` and `+0x2215eca`, are the code that made that decision; they sit
+0x2E5 past the tag call's own target (`0x2215950`), in the same region.
+
+What the log shows in the frame before it: `the card's clock per frame:
+nothing of ours queued 99.8 ms (the card about 34% busy by this count), 92.2 ms
+of that while the submitting thread was working`. Nothing else out of the
+ordinary -- no device-removed, no reset, no DRED breadcrumb, and only the two
+benign WARN classes in the whole run.
+
+**Not attributed.** One crash in one run. MFG SUPER MOTION was capturing and
+generating at x6 on the same card at the time, which is the heaviest thing this
+GPU does; a run without it is the control, and that is the next data point.
+
+One thing this cost, now fixed: `play.ps1` and `run2.ps1` deleted `log-<tag>`
+before every launch, so the crash log was destroyed by the relaunch that
+followed it. Both now move the previous run to `log-<tag>.err.txt.prev`.

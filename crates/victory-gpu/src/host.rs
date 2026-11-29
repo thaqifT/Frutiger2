@@ -651,8 +651,11 @@ static TRAIL: Mutex<std::collections::VecDeque<(u64, u32, String)>> = Mutex::new
 /// (`VICTORY_LATE_WAIT`), at 30 submissions a frame and 4-7 frames a second:
 /// 96 entries held the last 0.6 s and the sweeps of idle staging buffers took
 /// most of those. 256 covers 1.7 s of submissions, and the sweeps have a ring
-/// of their own ([`TRAIL_SWEEPS`]) so they cannot evict them.
-const TRAIL_MOST: usize = 256;
+/// of their own ([`TRAIL_SWEEPS`]) so they cannot evict them. The slow-frame
+/// dump asks a different question of the same ring — where a frame's five
+/// seconds went — and a 5 s frame evicts its own start at 256; 1,024 covers
+/// 6.8 s and costs 1,024 short strings.
+const TRAIL_MOST: usize = 1_024;
 
 /// Routine churn that would otherwise fill [`TRAIL`]: staging buffers of
 /// textures let go, which happens on most submissions.
@@ -874,6 +877,225 @@ fn card_clock_line(frames: f64, ms: f64) {
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+}
+
+/// How long a frame has to take to be dumped in full: `VICTORY_SLOW_FRAME_MS`,
+/// 200 by default, `0` never. [`card_clock_line`] is a second's average and
+/// the stalls this port owns are one frame each: the two 212 ms frames of
+/// `tail2` had our submitting thread working while the title submitted
+/// nothing, and a mean over seven frames cannot say which of them it was.
+fn slow_frame_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_SLOW_FRAME_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200)
+    })
+}
+
+/// How many draws a frame must have drawn to be dumped: 800 by default, `0`
+/// every frame. The same cut the frame line is read at: below it are menus,
+/// the loading screens and the title's own first frames, whose stalls are not
+/// the ones this is for — and a loading screen alone filled the whole dump of
+/// `slow1` before a world frame was seen.
+fn slow_frame_draws() -> u64 {
+    static DRAWS: OnceLock<u64> = OnceLock::new();
+    *DRAWS.get_or_init(|| {
+        std::env::var("VICTORY_SLOW_FRAME_DRAWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(800)
+    })
+}
+
+/// The dump's lines for a whole run. A stall is caught in the first minute or
+/// not at all; 2,000 lines is 500 kB of log rather than 5 MB.
+const SLOW_LINES_MOST: u32 = 2_000;
+
+/// The trail's entries a dump shows: the newest of the frame, so a frame with
+/// thirty submissions in it says what its end was doing rather than its start.
+const SLOW_TRAIL_MOST: usize = 12;
+
+/// Microseconds the host's `Present` call itself has taken, since the start.
+/// Not swapped by the second's lines: a frame that spans a swap can still be
+/// asked how much of it went in `Present`. With two buffers, a capture tool in
+/// the chain, or a display that has not taken the last flip, `Present` waits,
+/// and the wait is ours to see rather than the title's to explain.
+static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The counters one frame is split by, read together: submitting and waiting
+/// for the card, copying back, the whole preparing and its texture refreshes
+/// (timed apart, so not a part of it), the card's clock, and `Present`. All but
+/// the last are swapped to zero by the second's lines, which is why the frame's
+/// before-values are kept beside them ([`SlowFrame`]).
+fn frame_counters() -> [u64; 8] {
+    [
+        SUBMISSION_US[0].load(Ordering::Relaxed),
+        SUBMISSION_US[1].load(Ordering::Relaxed),
+        COPY_BACK[0].load(Ordering::Relaxed),
+        PREPARING[0].load(Ordering::Relaxed),
+        PREPARING[2].load(Ordering::Relaxed),
+        CARD_CLOCK_US[0].load(Ordering::Relaxed),
+        CARD_CLOCK_US[1].load(Ordering::Relaxed),
+        PRESENT_US.load(Ordering::Relaxed),
+    ]
+}
+
+/// What the slow-frame dump keeps from one frame to the next: when the last
+/// counted frame ended, what the submitting thread had worked by then, how
+/// many draws had been made, the counters at that moment, and the lines it
+/// has left to say.
+struct SlowFrame {
+    at: std::time::Instant,
+    worked: u64,
+    drawn: u64,
+    counters: [u64; 8],
+    left: u32,
+}
+
+impl SlowFrame {
+    fn new() -> Self {
+        SlowFrame {
+            at: std::time::Instant::now(),
+            worked: worked(),
+            drawn: crate::draw::drawn(),
+            counters: frame_counters(),
+            left: SLOW_LINES_MOST,
+        }
+    }
+}
+
+/// What the submitting thread was doing, as [`SUBMITTING`] numbers it.
+fn phase_name(phase: u64) -> &'static str {
+    match phase {
+        1 => "preparing a submission",
+        2 => "waiting for the card to run one",
+        3 => "copying back what one wrote",
+        _ => "between submissions",
+    }
+}
+
+/// The lines a slow frame says: how its time split, and the trail's entries of
+/// it in order, so the stall is named and not only sized.
+///
+/// `worked` is what the submitting thread worked in the frame, from
+/// [`worked`], which is never reset; the rest are [`frame_counters`] now and
+/// at the frame before. A counter the second's line swapped to zero under this
+/// frame has no delta, and the line says so rather than reading zero.
+///
+/// The card's idle is added when a stretch of it ends, so the frame a stretch
+/// ended in can be shown more idle than it took: read that across the dumps,
+/// not off one.
+fn slow_frame_lines(
+    frame: std::time::Duration,
+    worked: u64,
+    drew: u64,
+    counters: [u64; 8],
+    before: [u64; 8],
+) -> Vec<String> {
+    let ms = |us: u64| us as f64 / 1000.0;
+    let split = |i: usize| (counters[i] >= before[i]).then(|| counters[i] - before[i]);
+    let said = |i: usize| match split(i) {
+        Some(us) => format!("{:.1} ms", ms(us)),
+        None => "reset by the second's line".to_string(),
+    };
+    let frame_ms = ms(frame.as_micros() as u64);
+    let busy = match split(5) {
+        Some(idle) if frame_ms > 0.0 => {
+            format!(
+                " ({:.0}% busy by that count)",
+                (100.0 * (1.0 - ms(idle) / frame_ms)).clamp(0.0, 100.0)
+            )
+        }
+        _ => String::new(),
+    };
+    // What the thread worked that neither of the two timed spans covers: the
+    // settle before a submission, the read-backs and the tail after the copies.
+    let rest = match (split(0), split(2)) {
+        (Some(preparing), Some(back)) => {
+            let timed = preparing + back;
+            if worked > timed {
+                format!(
+                    "; {:.1} ms of that in settling, read-backs and the tail",
+                    ms(worked - timed)
+                )
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    };
+    let mut lines = vec![
+        format!(
+            "the slow frame: {frame_ms:.1} ms, {drew} draws, our submitting thread worked {:.1} of it; \
+             preparing {}, waiting for the card {}, copying back {}{rest}; the card had nothing of ours \
+             queued {}{busy}, {} of that behind us; the host's Present took {}",
+            ms(worked),
+            said(0),
+            said(1),
+            said(2),
+            said(5),
+            said(6),
+            said(7)
+        ),
+        format!(
+            "  of that preparing, the texture refreshes were {}, timed apart and possibly outside it; at \
+             the present the submitting thread was {} for {:.1} ms, {} lists",
+            said(4),
+            phase_name(SUBMITTING[0].load(Ordering::Relaxed)),
+            ms(now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed))),
+            SUBMITTING[1].load(Ordering::Relaxed)
+        ),
+    ];
+    // The trail is written by the submitting thread as it goes, and its
+    // entries carry when and on which thread. A stall inside one function
+    // leaves no entry in it at all, so the dump names the longest silence
+    // between two entries rather than only listing the entries: what the
+    // thread was doing before the silence began and after it ended is the
+    // answer when nothing was written for a third of a second.
+    let from = now_us().saturating_sub(frame.as_micros() as u64);
+    let end = from + frame.as_micros() as u64;
+    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let mine: Vec<&(u64, u32, String)> = trail.iter().filter(|(at, _, _)| *at >= from).collect();
+    if !mine.is_empty() {
+        let mut gap = mine[0].0.saturating_sub(from);
+        let mut gap_at = from;
+        let mut before = String::from("<the frame began>");
+        let mut after = mine[0].2.clone();
+        for pair in mine.windows(2) {
+            let this = pair[1].0.saturating_sub(pair[0].0);
+            if this > gap {
+                gap = this;
+                gap_at = pair[0].0;
+                before = pair[0].2.clone();
+                after = pair[1].2.clone();
+            }
+        }
+        let tail = end.saturating_sub(mine[mine.len() - 1].0);
+        if tail > gap {
+            gap = tail;
+            gap_at = mine[mine.len() - 1].0;
+            before = mine[mine.len() - 1].2.clone();
+            after = String::from("<the frame ended>");
+        }
+        lines.push(format!(
+            "  {} things noted in that frame; the longest silence in it was {:.1} ms, {:.1} ms in, \
+             between \"{before}\" and \"{after}\"",
+            mine.len(),
+            ms(gap),
+            ms(gap_at.saturating_sub(from))
+        ));
+        let shown = mine.len().min(SLOW_TRAIL_MOST);
+        lines.push(format!("  the last {shown} of them, oldest first:"));
+        for (at, thread, what) in mine.iter().skip(mine.len() - shown) {
+            lines.push(format!(
+                "  {:.1} ms in, thread {thread}: {what}",
+                ms(at.saturating_sub(from))
+            ));
+        }
+    }
+    lines
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -9560,6 +9782,8 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// What the slow-frame dump keeps between frames.
+    slow: SlowFrame,
 }
 
 impl Meter {
@@ -9574,6 +9798,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            slow: SlowFrame::new(),
         }
     }
 
@@ -9613,8 +9838,55 @@ impl Meter {
         true
     }
 
+    /// Dumps a frame that took [`slow_frame_ms`] or more and drew at least
+    /// [`slow_frame_draws`]: how its time split, and what the trail says was
+    /// happening in it.
+    ///
+    /// Read before the second's gate in [`Meter::frame`]: the frame line is
+    /// made once a second, and a stall between two of them would never be
+    /// seen. The counters are read every frame (seven loads) so that the frame
+    /// a stall lands in has the one before it to subtract; nothing is written
+    /// until a frame is slow, and the lines go to the meter's thread so that
+    /// presenting never waits on the log.
+    fn slow_frame(&mut self) {
+        let now = std::time::Instant::now();
+        let since = std::mem::replace(&mut self.slow.at, now);
+        let frame = now - since;
+        let worked = worked();
+        let was = std::mem::replace(&mut self.slow.worked, worked);
+        let drawn = crate::draw::drawn();
+        let drew = drawn.saturating_sub(std::mem::replace(&mut self.slow.drawn, drawn));
+        let counters = frame_counters();
+        let before = std::mem::replace(&mut self.slow.counters, counters);
+        let threshold = slow_frame_ms();
+        // The first frame is the wait for the title to start, not a stall.
+        if threshold == 0 || self.frames == 0 || self.slow.left == 0 {
+            return;
+        }
+        if drew < slow_frame_draws() || frame < std::time::Duration::from_millis(threshold) {
+            return;
+        }
+        let mut lines = slow_frame_lines(frame, worked.saturating_sub(was), drew, counters, before);
+        if lines.len() as u32 >= self.slow.left {
+            lines.truncate(self.slow.left as usize);
+            lines.push(format!(
+                "  that is the last slow frame this run dumps ({SLOW_LINES_MOST} lines); \
+                 VICTORY_SLOW_FRAME_MS=0 turns the dump off"
+            ));
+            self.slow.left = 0;
+        } else {
+            self.slow.left -= lines.len() as u32;
+        }
+        meter_lines(move || {
+            for line in lines {
+                tracing::info!("{line}");
+            }
+        });
+    }
+
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        self.slow_frame();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -9994,6 +10266,82 @@ mod present_status_tests {
     }
 }
 
+#[cfg(test)]
+mod slow_frame_tests {
+    use super::*;
+
+    /// A frame's split is each counter less what it was at the frame before.
+    #[test]
+    fn a_frame_is_split_by_what_its_counters_gained() {
+        let before = [1_000, 2_000, 3_000, 400, 500, 6_000, 700, 100_000];
+        let counters = [
+            178_000, 9_000, 12_100, 150_000, 20_000, 61_300, 18_400, 101_700,
+        ];
+        let text = slow_frame_lines(
+            std::time::Duration::from_micros(212_400),
+            190_200,
+            1_400,
+            counters,
+            before,
+        )
+        .join("\n");
+        assert!(text.contains("212.4 ms"), "{text}");
+        // The dump carries its own draw count, so a reader need not guess
+        // from the frame lines whether this frame was in the world.
+        assert!(text.contains("212.4 ms, 1400 draws,"), "{text}");
+        assert!(
+            text.contains("our submitting thread worked 190.2"),
+            "{text}"
+        );
+        assert!(text.contains("preparing 177.0 ms"), "{text}");
+        assert!(text.contains("copying back 9.1 ms"), "{text}");
+        // 55.3 ms of the frame with nothing of ours queued: 74% busy.
+        assert!(text.contains("55.3 ms"), "{text}");
+        assert!(text.contains("74% busy"), "{text}");
+        // Of the preparing: the texture refreshes are timed apart from it.
+        assert!(text.contains("texture refreshes were 19.5 ms"), "{text}");
+        // Present is monotonic, so its delta is exact even across a swap.
+        assert!(text.contains("Present took 1.7 ms"), "{text}");
+        // 190.2 ms worked less the 177.0 preparing and 9.1 copying back:
+        // the settle before the submission and the tail after the copies.
+        assert!(
+            text.contains("4.1 ms of that in settling, read-backs and the tail"),
+            "{text}"
+        );
+    }
+
+    /// A counter the second's lines swapped to zero under the frame has no
+    /// delta, and says so rather than reading as no time at all.
+    #[test]
+    fn a_counter_reset_under_the_frame_says_so() {
+        let before = [150_000, 2_000, 3_000, 400, 500, 6_000, 700, 100_000];
+        let counters = [
+            10_000, 9_000, 12_100, 150_000, 20_000, 61_300, 18_400, 101_700,
+        ];
+        let text = slow_frame_lines(
+            std::time::Duration::from_micros(212_400),
+            190_200,
+            1_400,
+            counters,
+            before,
+        )
+        .join("\n");
+        assert!(
+            text.contains("preparing reset by the second's line"),
+            "{text}"
+        );
+        // The counters that were not reset are still exact.
+        assert!(text.contains("copying back 9.1 ms"), "{text}");
+        assert!(text.contains("waiting for the card 7.0 ms"), "{text}");
+        // Without a preparing span there is nothing to subtract the copying
+        // back from, so the rest is not claimed.
+        assert!(
+            !text.contains("in settling, read-backs and the tail"),
+            "{text}"
+        );
+    }
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
@@ -10279,7 +10627,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            let presenting = std::time::Instant::now();
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            PRESENT_US.fetch_add(presenting.elapsed().as_micros() as u64, Ordering::Relaxed);
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());

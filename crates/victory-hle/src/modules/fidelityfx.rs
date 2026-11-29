@@ -238,6 +238,9 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     let (host, version) = load(dir)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
+    // Frame generation reads its own DLLs from the same build of the SDK, and
+    // has to know before the window's swap chain is made.
+    victory_gpu::framegen::use_dir(dir);
     if !is_fsr_4_1_2(&version) {
         tracing::warn!(
             version,

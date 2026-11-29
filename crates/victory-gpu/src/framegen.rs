@@ -1,6 +1,6 @@
 //! AMD's frame generation on the host (`VICTORY_FRAMEGEN=1`, off by default;
-//! needs the FSR redirect, `VICTORY_FSR_DLL`, whose folder must also hold
-//! AMD's signed `amd_fidelityfx_loader_dx12.dll` and
+//! needs the FSR redirect, `VICTORY_FIDELITYFX_DIR`, whose folder must also
+//! hold AMD's signed `amd_fidelityfx_loader_dx12.dll` and
 //! `amd_fidelityfx_framegeneration_dx12.dll`): the window's swap chain is
 //! AMD's frame generation one ([`swap_chain`]), a frame generation context is
 //! fed by the title's own upscale ([`prepare`]: its depth, motion vectors,
@@ -202,16 +202,30 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// The last frame prepared, plus one.
 static PREPARED: AtomicU64 = AtomicU64::new(0);
 
-/// The folder of the PC FSR DLL (`VICTORY_FSR_DLL`), where AMD's loader and
-/// frame generation DLL are looked for.
-fn dir() -> Option<std::path::PathBuf> {
-    let dll =
-        std::path::PathBuf::from(std::env::var_os("VICTORY_FSR_DLL").filter(|p| !p.is_empty())?);
-    dll.parent().map(std::path::Path::to_path_buf)
+/// The folder AMD's signed FidelityFX DLLs are read from: the same one the
+/// title's upscaler is served out of (`VICTORY_FIDELITYFX_DIR`), so the two
+/// effects come from one build of the SDK.
+static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Names the folder holding `amd_fidelityfx_loader_dx12.dll`,
+/// `amd_fidelityfx_upscaler_dx12.dll` and
+/// `amd_fidelityfx_framegeneration_dx12.dll`. Called by the launcher before
+/// the window is made, because the swap chain itself is the SDK's.
+pub fn use_dir(dir: &std::path::Path) {
+    let _ = DIR.set(dir.to_path_buf());
+}
+
+/// That folder, named by [`use_dir`] or by `VICTORY_FIDELITYFX_DIR`.
+fn dir() -> Option<&'static std::path::PathBuf> {
+    if let Some(dir) = DIR.get() {
+        return Some(dir);
+    }
+    let named = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|p| !p.is_empty())?;
+    Some(DIR.get_or_init(|| std::path::PathBuf::from(named)))
 }
 
 /// Whether `VICTORY_FRAMEGEN=1` asks for frame generation, with the PC FSR
-/// redirect (`VICTORY_FSR_DLL`) to feed it.
+/// redirect (`VICTORY_FIDELITYFX_DIR`) to feed it.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -219,7 +233,7 @@ pub fn on() -> bool {
         let on = asked && dir().is_some();
         if asked && !on {
             tracing::warn!(
-                "frame generation off: VICTORY_FRAMEGEN=1 needs VICTORY_FSR_DLL (AMD's signed FidelityFX DLLs)"
+                "frame generation off: VICTORY_FRAMEGEN=1 needs VICTORY_FIDELITYFX_DIR (AMD's signed FidelityFX DLLs)"
             );
         } else if on {
             tracing::info!(

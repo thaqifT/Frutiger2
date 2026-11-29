@@ -74,16 +74,31 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // The host's FSR serves the title's whether or not the 4K preset is asked
+    // for: without it the title's own Xbox DLL is refused by the host policy
+    // and the title renders plain, and frame generation has no upscale of the
+    // title's to be fed by.
+    if let Some(dir) = cfg.fidelityfx_dir.as_deref() {
+        // Select the provider before the first lookup builds the import registry.
+        let loaded = victory_hle::modules::fidelityfx::use_host_dir(dir);
+        if fsr.is_some() {
+            loaded
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+        } else if let Err(why) = loaded {
+            tracing::warn!(
+                folder = %dir.display(),
+                "the PC FSR upscaler was not loaded, so the title renders plain: {why}"
+            );
+        }
+    }
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
+        anyhow::ensure!(
+            cfg.fidelityfx_dir.is_some(),
+            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder."
+        );
         fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
-        let dir = cfg.fidelityfx_dir.as_deref().context(
-            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
-        )?;
-        // Select the provider before the first lookup builds the import registry.
-        victory_hle::modules::fidelityfx::use_host_dir(dir)
-            .map_err(anyhow::Error::msg)
-            .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
         unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };

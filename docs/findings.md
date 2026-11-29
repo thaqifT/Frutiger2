@@ -2262,3 +2262,111 @@ GPU does; a run without it is the control, and that is the next data point.
 One thing this cost, now fixed: `play.ps1` and `run2.ps1` deleted `log-<tag>`
 before every launch, so the crash log was destroyed by the relaunch that
 followed it. Both now move the previous run to `log-<tag>.err.txt.prev`.
+
+## `anr` -- ANR FG cannot start here, and the log says why in one line
+
+Apex Neural Rendering FG (ANR, `apex-compute/ANR`, release `FG-V.B20`) was
+installed over the release build as `dxgi.dll` -- the package's own
+`game\` payload, copied whole, with `LogLevel=1` for the run. This is the
+third frame-generation route tried against this title, after native FSR3 and
+after OptiScaler driving FSR3.
+
+**It hooks. It does not generate.** `OptiScaler.log` line 158, at swapchain
+creation and before frame 0:
+
+```
+[11:53:16.702972] [D] CreateSwapChainForHwnd Width: 1920, Height: 1080, Format: 28, Count: 2, Flags: 0, Hwnd: E0576, SkipWrapping: false
+[11:53:16.703007] [I] CaptureDevice Captured D3D12 device from command queue: 1C94784C3A0
+[11:53:16.703031] [D] SetD3D12Objects Using D3D12 objects, device: 1C94784C3A0, queue: 1C938C7A000
+[11:53:16.703052] [W] CreateSwapChainForHwnd Can't init FG Feature or invalid FGOutput setting!
+```
+
+The swapchain is wrapped anyway (`WrappedIDXGISwapChain4 1 created`) and
+`Present` passes straight through for the whole run -- 9,498 log lines of
+`LocalPresent` and `Calling original present`, not one dispatch. So the cost
+of the experiment was the hooks and nothing else.
+
+### Why it cannot init: ANR is a *provider*, not a generator
+
+ANR ships exactly one binary of consequence:
+
+```
+OptiScaler\custom\Apex Neural Rendering FG\dlssg\nvngx_dlssg.dll   3,598 KB
+```
+
+`nvngx_dlssg.dll` is the name the **game** loads when it wants DLSS Frame
+Generation. ANR replaces that file. Nothing else calls it. So ANR is only ever
+entered through `NVSDK_NGX_DLSSG_Init` / `Dispatch`, which the title never
+issues -- it has no DLSS, no FSR FG, and no upscaler at all.
+
+OptiScaler's own `OptiScaler.ini` states the same thing as a precondition on
+each input it can offer:
+
+```
+31 : ; nvngxfg  - Limited to FSR 3 FG (MFG with DLSS Enabler's dll). Requires DLSSG in the game.
+33 : ; upscaler - Upscaler must be enabled. Can be used with any FG Output, but might be imperfect with some.
+```
+
+The installed config had `FGInput=nvngxfg` (line 37) with `FGOutput=auto`
+(line 44). `auto` resolves to `nofg` when the input has no source, and
+`CreateSwapChainForHwnd` reports exactly that. The other input, `upscaler`,
+needs the title to run DLSS/FSR/XeSS through OptiScaler -- and `Dx12Upscaler`
+was `dlss`, which the same log records as unavailable:
+
+```
+[11:53:11.064352] [W] CheckUpscalerFiles nvngx.dll not found!
+[11:53:11.088414] [W] CheckUpscalerFiles libxess.dll not found!
+[11:53:11.094041] [W] LoadProxyLibrary Can't find amd_fidelityfx_upscaler_dx12.dll, returning nullptr!
+[11:53:11.095132] [W] LoadProxyLibrary Can't find amd_fidelityfx_framegeneration_dx12.dll, returning nullptr!
+```
+
+and by the device line for the card itself:
+
+```
+Upscaler support - fsr4: int8-2, asic family: 143, revision: 41, driver model: INT8_2, dlss: false
+```
+
+**Conclusion.** ANR FG is not a swapchain-capture generator. It is a
+`nvngx_dlssg.dll` substitution, and a substitution needs a call site. The title
+has none, so the FG feature cannot initialise, so `Present` is passthrough.
+This is the same wall as `fidelityfx.rs` refusing FG and as FSR3 needing a
+game-side integration -- third independent route, same answer. Do not retry it
+without a way to make the title issue a DLSSG or upscaler dispatch.
+
+### What the run did measure: the presents are already paced at 30
+
+`LocalPresent` logs a frametime per present. 2,136 of them over the run:
+
+| bucket (ms) | count | share |
+|---|---|---|
+| <= 20 | 8 | 0.4 % |
+| 20 -- 28 | 8 | 0.4 % |
+| **28 -- 36** | **1,333** | **62.4 %** |
+| 36 -- 50 | 16 | 0.7 % |
+| 50 -- 80 | 60 | 2.8 % |
+| 80 -- 120 | 504 | 23.6 % |
+| 120 -- 200 | 104 | 4.9 % |
+| > 200 | 103 | 4.8 % |
+
+mean 65.1 ms, median 33.5 ms, p10 33.0, p90 134.6, p99 299.1.
+
+Two modes, and they are the two halves of a generated pair. 62 % of presents
+arrive on a 33 ms cadence -- 30 fps -- and 24 % arrive on a ~100 ms cadence,
+which is the real frame. That is frame generation doing its job: the output
+cadence is already at the target, and what is left to feel is the real frame
+underneath it and the 9.7 % of presents that land past 120 ms.
+
+**So the ×3 cap is not the problem any more -- the base rate is.** At 6.9 fps
+world / ~10 fps in this lighter spot, two of every three displayed frames are
+guesses, and every real frame is a 100 ms step the interpolator has to cover.
+Raising the multiplier adds more guesses between the same steps. The lever that
+matters is the 80--120 ms bucket and the >200 ms tail, not the multiplier.
+
+### Uninstall
+
+Delete from `target\release\`: `dxgi.dll`, `OptiScaler.ini`, `OptiScaler.log`,
+`OptiScaler\`. Nothing else was touched; the package's own `uninstall.ps1`
+does the same. Left installed it is pure overhead -- it hooks
+`CreateSwapChainForHwnd`, `Present`, `D3D12CreateDevice`, `HookToCommandList`
+and the AMD extension factory, and tracks RTV/SRV/UAV bindings, for a feature
+that never starts.

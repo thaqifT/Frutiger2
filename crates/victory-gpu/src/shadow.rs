@@ -1642,6 +1642,16 @@ fn workers() -> &'static Workers {
     workers
 }
 
+/// Jobs handed to [`wide`]'s threads and not yet done, for a freeze dump: a
+/// submitting thread waiting inside `wide` with this high is waiting on the
+/// pool, and one waiting with it at 0 is waiting on a lock a job holds.
+static OUTSTANDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`OUTSTANDING`].
+pub(crate) fn wide_outstanding() -> usize {
+    OUTSTANDING.load(Ordering::Relaxed)
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
@@ -1659,8 +1669,10 @@ fn wide(jobs: Vec<Job>) {
         for job in jobs {
             let left = left.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
+            OUTSTANDING.fetch_add(1, Ordering::Relaxed);
             queue.push_back(Box::new(move || {
                 job();
+                OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                 *n -= 1;
                 if *n == 0 {

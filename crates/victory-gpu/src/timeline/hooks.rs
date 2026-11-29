@@ -216,10 +216,11 @@ wrapped! {
 const ONLY_REAL: usize = 29;
 
 /// Asks the system for the real functions, and points our own import table
-/// at the wrappers: once, if a timeline is wanted.
+/// at the wrappers: once, if a timeline is wanted, or long waits are to be
+/// named (`VICTORY_WAITS`).
 fn arm() -> bool {
     static ONCE: Once = Once::new();
-    if !super::record::wanted() {
+    if !super::record::wanted() && super::record::long_waits() == 0 {
         return false;
     }
     ONCE.call_once(wrap_own);

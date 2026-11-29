@@ -2358,22 +2358,31 @@ impl State {
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
         Self::card_accounting(heap, host, frame, room);
-        // The frames in about four seconds, between 16 and 256: how long a
-        // slot with nothing to upload waits at most for its next look. In
-        // frames alone it was 120: four minutes at the opening cutscene's
-        // half a frame per second, while the title streams by the clock.
-        // (About a second before the runtime told of the memory it maps:
-        // the looks are now only for what that does not tell.)
+        // How long a slot with nothing to upload waits at most for its next
+        // look, in FRAMES OF THE FRAME'S OWN TIME: `LOOK_AGAIN_MS` of wall
+        // clock, between 4 and 256 frames.
+        //
+        // It was counted by the gap between passes (`4000 / took`), which is
+        // the frame's time only when one pass runs a frame. Several run: the
+        // gap is then a fraction of a frame, `most` climbs to the 256 clamp,
+        // and at four frames a second a slot whose memory had arrived waited
+        // 64 s for its next look. Measured in run vram2: the queue's oldest
+        // due slot was written 136 frames back, and `crate::texlate` read
+        // "the same after waiting for memory" at 18,176 ms mean with 90%
+        // past 32 s, while the ladder to 256 frames is what that number is.
+        // (About a second before the runtime told of the memory it maps: the
+        // looks are now only for what that does not tell.)
         static PASSED: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
-        // (`took` is since the last pass, of any heap and list: several a
-        // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
-        // second; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
+        let each = frame_ms(frame, now);
         let most = match look_ms() {
-            Some(ms) => (ms / frame_ms(frame, now)).clamp(1, 256),
-            None => (4000 / took).clamp(16, 256),
+            Some(ms) => (ms / each).clamp(1, 256),
+            None => (LOOK_AGAIN_MS / each).clamp(4, 256),
         };
+        PASS_GAP_MS.store(took, Ordering::Relaxed);
+        FRAME_MS.store(each, Ordering::Relaxed);
+        LOOK_AGAIN.store(most, Ordering::Relaxed);
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -4673,6 +4682,21 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         unsafe { l1.OMSetDepthBounds(min, max) };
     }
 }
+
+/// How long, in wall clock, a slot whose memory was not there waits at most
+/// for its next look, counted into frames by [`frame_ms`] (see [`look_ms`]
+/// for the knob that overrides it).
+///
+/// Four seconds counted in passes was 34-64 s at four frames a second; two
+/// seconds counted in frames is two seconds whatever the frame rate.
+const LOOK_AGAIN_MS: u64 = 2000;
+
+/// What the last texture pass set [`LOOK_AGAIN_MS`] to, in frames, the frame
+/// time it counted with, and the gap since the pass before it: for the
+/// queue's line, so the wait a slot can take is measured and not inferred.
+pub(crate) static LOOK_AGAIN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FRAME_MS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PASS_GAP_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The longest wait, in milliseconds, between two looks at a texture slot
 /// whose memory is not there yet (`VICTORY_TEXTURE_LOOK_MS`; unset: about

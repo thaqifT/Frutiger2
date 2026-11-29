@@ -196,7 +196,7 @@ impl Names {
 
     /// Where a stack says the thread was: the innermost functions that are
     /// not the standard library's or this module's.
-    fn site(&mut self, stack: &[usize; DEPTH]) -> String {
+    pub(super) fn site(&mut self, stack: &[usize; DEPTH]) -> String {
         let mut parts: Vec<String> = Vec::new();
         for &address in stack.iter().take_while(|a| **a != 0) {
             let name = self.of(address);

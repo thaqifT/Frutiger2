@@ -22,6 +22,9 @@ pub struct PreparedImage {
     pub bytes: Vec<u8>,
     /// BLAKE3 of the original bytes: identifies the exact build.
     pub original_hash: blake3::Hash,
+    /// Whether the title's GPU-location watchdog's kill branch was stepped
+    /// over ([`WATCHDOG_SITE`]).
+    pub watchdog_skipped: bool,
 }
 
 impl PreparedImage {
@@ -106,15 +109,86 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         }
     }
 
+    // The watchdog's kill branch, last: it reads the finished copy and is the
+    // only change made to code rather than to a header field.
+    let watchdog_skipped = skip_watchdog_enabled() && skip_watchdog(&mut bytes);
+
     Ok(PreparedImage {
         info,
         bytes,
         original_hash: blake3::hash(original),
+        watchdog_skipped,
     })
 }
 
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
+
+/// The title's GPU-location watchdog, and the branch that ends the run when it
+/// trips.
+///
+/// `+0x2215a60` is a timer callback: it sleeps a second, then walks 64 slots of
+/// up to eight entries each (`+0x6844a20`) and compares each entry's age,
+/// scaled, against a deadline of 300 (`+0x6159e20`). An entry past it calls the
+/// fatal reporter at `+0x23cf620`, which logs the tag "GPU Loc Sig" and writes
+/// `0x4d8bd421` to address 0.
+///
+/// That is a smoke alarm, not the fire: it fires when one of the title's own
+/// waits has been outstanding far too long, and on this port that wait is a
+/// stall in the host's GPU path. Dying there buys nothing - the run is already
+/// lost - and it destroys the log that would have named the stall. So the
+/// branch is stepped over (`VICTORY_SKIP_WATCHDOG=0` keeps the title's own
+/// behaviour).
+///
+/// Only the branch is touched. `jae` at `+0x2215bdc` jumps to `+0x2215c0c`;
+/// falling through runs `inc rdi` at `+0x2215bde`, which is the loop's own
+/// continue. The two `mov dword [0], ...` stores are left alone: the one at
+/// `+0x2215c35` is followed by `int3` at `+0x2215c40`, so nop-ing the store
+/// lands on the breakpoint instead of past it, which is what turned an earlier
+/// attempt at this into a hang.
+const WATCHDOG_SITE: &[u8] = &[
+    0x84, 0xc0, // test al, al            - the feature gate's answer
+    0x74, 0x06, // je +6                  - 0: the check is off, skip it
+    0xc5, 0x78, 0x2e, 0xc7, // vcomiss xmm0, xmm7     - the age against the deadline
+    0x73, 0x2e, // jae +0x2e              - past it: to the reporter
+];
+
+/// Whether the watchdog's branch is stepped over: on unless
+/// `VICTORY_SKIP_WATCHDOG=0` asks for the title's own behaviour.
+fn skip_watchdog_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_WATCHDOG").is_none_or(|v| v != "0"))
+}
+
+/// Steps over the watchdog's kill branch in `bytes`, if this build has it
+/// exactly once. Returns whether it did.
+fn skip_watchdog(bytes: &mut [u8]) -> bool {
+    let Some(at) = unique_site(bytes, WATCHDOG_SITE) else {
+        return false;
+    };
+    let branch = at + WATCHDOG_SITE.len() - 2;
+    bytes[branch..branch + 2].copy_from_slice(&[0x90, 0x90]);
+    true
+}
+
+/// The one offset at which `needle` appears in `hay`, if it appears exactly
+/// once: a patch that could land in two places does not land at all.
+fn unique_site(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let mut found = None;
+    let mut at = 0;
+    while at + needle.len() <= hay.len() {
+        let Some(i) = hay[at..].windows(needle.len()).position(|w| w == needle) else {
+            break;
+        };
+        let abs = at + i;
+        if found.is_some() {
+            return None;
+        }
+        found = Some(abs);
+        at = abs + 1;
+    }
+    found
+}
 
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
@@ -176,6 +250,34 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steps_over_the_watchdogs_branch_and_nothing_else() {
+        let mut bytes = vec![0u8; 0x40];
+        bytes[0x10..0x10 + WATCHDOG_SITE.len()].copy_from_slice(WATCHDOG_SITE);
+        assert!(skip_watchdog(&mut bytes));
+        let branch = 0x10 + WATCHDOG_SITE.len() - 2;
+        assert_eq!(&bytes[branch..branch + 2], &[0x90, 0x90], "the jae is two nops");
+        assert_eq!(
+            &bytes[0x10..branch],
+            &WATCHDOG_SITE[..WATCHDOG_SITE.len() - 2],
+            "the gate and the compare are untouched"
+        );
+        assert_eq!(bytes[branch + 2], 0, "nothing past the branch is touched");
+
+        // Two sites make it ambiguous, and an ambiguous patch lands nowhere.
+        let mut twice = vec![0u8; 0x80];
+        twice[0x10..0x10 + WATCHDOG_SITE.len()].copy_from_slice(WATCHDOG_SITE);
+        twice[0x40..0x40 + WATCHDOG_SITE.len()].copy_from_slice(WATCHDOG_SITE);
+        assert!(!skip_watchdog(&mut twice));
+        assert_eq!(&twice[0x10..0x10 + WATCHDOG_SITE.len()], WATCHDOG_SITE);
+        assert_eq!(&twice[0x40..0x40 + WATCHDOG_SITE.len()], WATCHDOG_SITE);
+
+        // A build without the site is left alone rather than guessed at.
+        let mut other = vec![0xccu8; 0x40];
+        assert!(!skip_watchdog(&mut other));
+        assert!(other.iter().all(|&b| b == 0xcc));
+    }
 
     #[test]
     fn patches_own_test_binary() {

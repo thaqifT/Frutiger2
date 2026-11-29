@@ -2,8 +2,8 @@
 //! a write takes a place in it (one atomic addition) and nothing else, so it
 //! can be done anywhere, the handler of write faults included.
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// What an event is.
@@ -270,10 +270,73 @@ impl Drop for CardWait {
 pub(super) fn waited(name: &'static str, object: u64, t0: u64) {
     let t1 = ticks();
     let us = micros(t1 - t0);
+    // `VICTORY_WAITS`: long waits are named whether or not a timeline is
+    // being written. A stall of the title's is a wait, and a wait that ends
+    // leaves nothing behind it but the clock; this is the only place that
+    // sees it while it is happening.
+    let floor = long_waits();
+    if floor != 0 && us >= floor.saturating_mul(1000) {
+        log_long_wait(name, object, us);
+    }
     if us >= 2 {
         let stack = if us >= DEEP { stack() } else { 0 };
         put(Kind::Wait, name, (t0, t1), object, CARD.with(Cell::get), stack);
     }
+}
+
+/// Waits at least this long (ms) are logged with the stack that asked for
+/// them: `VICTORY_WAITS=<ms>`, 0 or unset off. It needs the wrappers
+/// ([`super::hooks`]) armed, which [`wanted`] alone would not ask for, so
+/// [`super::hooks::arm`] asks here too.
+pub(super) fn long_waits() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_WAITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Lines [`log_long_wait`] may write: a stall is a handful, and a run that
+/// is slow everywhere should not fill the log with them.
+const WAITS_MOST: u64 = 200;
+
+fn log_long_wait(name: &'static str, object: u64, us: u64) {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) >= WAITS_MOST {
+        return;
+    }
+    // The system's symbol library is loaded here, once for the thread that
+    // was made to wait, and only because a wait was long enough to be worth
+    // naming: `Names::new` is not cheap, and it holds the process handle
+    // (`SymInitializeW`), so it is not shared.
+    thread_local! {
+        static NAMES: RefCell<Option<super::report::Names>> = const { RefCell::new(None) };
+    }
+    let mut frames = [0usize; DEPTH];
+    // SAFETY: room for `DEPTH` return addresses. The rest stay zero, which
+    // is where `site` stops.
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+            2,
+            DEPTH as u32,
+            frames.as_mut_ptr().cast(),
+            std::ptr::null_mut(),
+        );
+    }
+    let site = NAMES.with(|names| {
+        let mut slot = names.borrow_mut();
+        slot.get_or_insert_with(super::report::Names::new).site(&frames)
+    });
+    tracing::info!(
+        ms = us as f64 / 1000.0,
+        wait = name,
+        object = %format!("{object:#x}"),
+        thread = thread(),
+        frame = crate::frame::current(),
+        "a long wait: {site}"
+    );
 }
 
 /// `object` is about to be signalled.

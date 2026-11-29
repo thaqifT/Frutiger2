@@ -76,8 +76,24 @@ struct Job {
 static FREE: Mutex<Vec<Taken>> = Mutex::new(Vec::new());
 /// How far a block is looked for in a neighbour's picture, in pixels of half
 /// the small picture's size, and the side of a block there.
+///
+/// The search is the whole cost of a watched frame (`moved`): at 14 a block
+/// is looked for in 29x29 places, and with it on every frame the watch thread
+/// fell behind the world (381 of the 1,425 frames of a 285 s window, run
+/// pop1), frames that do not follow each other in number are dropped, and the
+/// world went unwatched. It is now asked for only by [`lone_on`], so the cost
+/// is paid when the moving-camera test is wanted and not otherwise.
 const REACH: i32 = 14;
 const HALF_BLOCK: usize = BLOCK / 2;
+
+/// Whether the moving-camera test runs (`VICTORY_POP_LONE=1`; off). It
+/// searches every block of the frame in both neighbours and is what made
+/// the watch too slow to follow the world; [`judge`] alone needs three
+/// `differ` passes and keeps up.
+fn lone_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POP_LONE").is_some_and(|v| v == "1"))
+}
 
 /// A small picture at half its size, as brightness and two colour differences.
 fn half(rgb: &[u8]) -> Vec<[i16; 3]> {
@@ -253,11 +269,11 @@ fn differ(a: &[u8], b: &[u8]) -> Vec<f32> {
 /// The blips of `now` between `before` and `after`, and its steps (the frame
 /// before `before` had `quiet` changes): numbers of blocks. `None` for the
 /// steps if the picture moves.
-fn judge(before: &[u8], now: &[u8], after: &[u8], quiet: &[f32]) -> (usize, Option<usize>) {
+fn judge(before: &[u8], now: &[u8], after: &[u8], quiet: &[f32]) -> (Vec<usize>, Option<usize>) {
     let (one, two, across) = (differ(before, now), differ(now, after), differ(before, after));
-    let blips = (0..one.len())
+    let blips: Vec<usize> = (0..one.len())
         .filter(|&n| one[n] > CHANGED && two[n] > CHANGED && across[n] < STAYED && across[n] * 3.0 < one[n])
-        .count();
+        .collect();
     let still = one.iter().filter(|&&d| d < 3.0).count() * 10 >= one.len() * 7;
     let steps = still.then(|| {
         (0..one.len()).filter(|&n| one[n] > CHANGED && two[n] < STAYED && quiet.get(n).is_some_and(|&d| d < STAYED)).count()
@@ -352,24 +368,31 @@ fn watch(from: &mpsc::Receiver<Job>) {
         }
         if let [first, before, now, after] = last.make_contiguous() {
             let (blips, steps) = judge(&before.rgb, &now.rgb, &after.rgb, &before.changed);
+            let across = WIDE / BLOCK;
+            // Which rows of the picture popped, so a line says where: row 0 is
+            // the top of the frame, row 22 the bottom.
+            let mut rows: Vec<usize> = blips.iter().map(|n| n / across).collect();
+            rows.sort_unstable();
+            rows.dedup();
             let side = &mut seen[now.phase];
             side.frames += 1;
-            side.blips += blips as u64;
-            side.blip_frames += u64::from(blips > 0);
+            side.blips += blips.len() as u64;
+            side.blip_frames += u64::from(!blips.is_empty());
             side.still += u64::from(steps.is_some());
             side.steps += steps.unwrap_or(0) as u64;
-            let lone = lone(&before.half, &now.half, &after.half);
+            let lone = if lone_on() { lone(&before.half, &now.half, &after.half) } else { Vec::new() };
             side.lone += lone.len() as u64;
             side.lone_frames += u64::from(!lone.is_empty());
-            if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
+            if !blips.is_empty() || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
                 let since: Vec<u64> = now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
                 tracing::info!(
-                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
+                    "pop watch: frame {} at {:.2} s: {} blips in rows {rows:?}, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
                     now.frame,
-                    now.ms as f64 / 1e3
+                    now.ms as f64 / 1e3,
+                    blips.len()
                 );
             }
-            if (blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 2)) && sets < 200 {
+            if (!blips.is_empty() || lone.len() > 1 || steps.is_some_and(|s| s > 2)) && sets < 4000 {
                 sets += 1;
                 save(before);
                 save(now);
@@ -416,13 +439,16 @@ mod tests {
         let (a, mut b) = (picture(100), picture(100));
         patch(&mut b, 3, 4, 0);
         let quiet = vec![0.0; (WIDE / BLOCK) * (HIGH / BLOCK)];
-        assert_eq!(judge(&a, &b, &a, &quiet), (1, Some(0)));
-        assert_eq!(judge(&a, &b, &b, &quiet), (0, Some(1)));
-        assert_eq!(judge(&a, &a, &a, &quiet), (0, Some(0)));
+        let counts = |v: (Vec<usize>, Option<usize>)| (v.0.len(), v.1);
+        assert_eq!(counts(judge(&a, &b, &a, &quiet)), (1, Some(0)));
+        assert_eq!(counts(judge(&a, &b, &b, &quiet)), (0, Some(1)));
+        assert_eq!(counts(judge(&a, &a, &a, &quiet)), (0, Some(0)));
         // All of it changes: a cut, no step.
-        assert_eq!(judge(&a, &picture(0), &picture(0), &quiet), (0, None));
+        assert_eq!(counts(judge(&a, &picture(0), &picture(0), &quiet)), (0, None));
         // What moved just before is no step either.
-        assert_eq!(judge(&a, &b, &b, &vec![9.0; quiet.len()]), (0, Some(0)));
+        assert_eq!(counts(judge(&a, &b, &b, &vec![9.0; quiet.len()])), (0, Some(0)));
+        // And the block it names is the one that popped: column 3, row 4.
+        assert_eq!(judge(&a, &b, &a, &quiet).0, vec![4 * (WIDE / BLOCK) + 3]);
     }
 
     #[test]

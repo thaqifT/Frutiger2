@@ -30,7 +30,10 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
+/// The most that are ever kept while the card has room ([`room`]): 4 GiB of
+/// them. Only a ceiling: [`spares`] keeps as many as are made ahead, because
+/// an empty block past that is 64 MiB of the card the title's own streamer
+/// cannot have, and the pool makes no use of it.
 const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
@@ -43,7 +46,7 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     if !crate::residency::on() {
-        SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+        set_spares(spares(memory, crate::host::keep_freed()), memory);
         return;
     }
     // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
@@ -51,7 +54,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
+    set_spares(limit, memory);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
@@ -70,9 +73,49 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        // As many as are made ahead ([`ahead`]) and no more: a block kept past
+        // that is never used (the pool tops the empty ones back up to `ahead`
+        // and no further, `Pool::take_ripe`) and is 64 MiB of the card held
+        // for nothing. `ahead` is itself clamped by this count (`Ripe::now`),
+        // so a kept count of `ahead` leaves the ripeness exactly as it was.
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => {
+            ahead().clamp(SPARE, SPARE_KEPT)
+        }
         _ => SPARE,
     }
+}
+
+/// [`spares`], said once each time the answer changes: what the card stood at
+/// when it did, how many blocks the pool held, and how much of that was empty.
+///
+/// The line is here because the threshold has no hysteresis (85 % of the
+/// budget) and the band it moves between is 4 GiB wide: the pool can grow that
+/// 4 GiB, cross the line on its own blocks, let them all go, and grow them
+/// again. A run that shows `kept` going back and forth with `used_mb` around
+/// 85 % is that, and each swing pays `CreateHeap` and `MakeResident` for every
+/// block it grows.
+fn set_spares(limit: usize, memory: Option<[u64; 4]>) {
+    let was = SPARES.swap(limit, Ordering::Relaxed);
+    if was == limit {
+        return;
+    }
+    let (blocks, empty) = match TEXTURES.try_lock() {
+        Ok(pool) => {
+            let blocks = pool.blocks();
+            (blocks, (blocks as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed)) >> 20)
+        }
+        Err(_) => (0, 0),
+    };
+    let [budget, used] = memory.map_or([0, 0], |m| [m[0] >> 20, m[1] >> 20]);
+    tracing::info!(
+        kept = limit,
+        was,
+        used_mb = used,
+        budget_mb = budget,
+        blocks,
+        empty_mb = empty,
+        "how many empty blocks of texture memory are kept changed"
+    );
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -783,7 +826,7 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 84, 0, 0]), true), ahead().clamp(SPARE, SPARE_KEPT));
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);

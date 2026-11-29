@@ -86,6 +86,30 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Askings, and why they came to nothing: no workers, no host copy, one
+/// already on its way and not found, residency or a staging buffer refused,
+/// bytes on their way already at [`MOST`], a copy that cannot be read (flags,
+/// state, grown, tiled, holds, not fresh, written by the host, an alias), a
+/// staging buffer that is not a whole first upload. Zero on the last is what
+/// makes an upload; the rest is why there was none.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+static WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Notes an asking that came to nothing, and says so once per power of two.
+fn why(which: usize) -> Option<Taken> {
+    STATS[4].fetch_add(1, Relaxed);
+    let n = WHY[which].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        let asked = ASKED.load(Relaxed);
+        let why: Vec<u64> = WHY.iter().map(|n| n.load(Relaxed)).collect();
+        tracing::info!(
+            "uploads ahead asked for {asked} times (VICTORY_UPLOAD_AHEAD=1), turned down for: no workers {}, no host copy {}, one already on its way and not found {}, residency or staging refused {}, bytes on their way already at the most {}, a copy that cannot be read {}, a staging buffer that is not a whole first upload {}",
+            why[0], why[1], why[2], why[3], why[4], why[5], why[6]
+        );
+    }
+    None
+}
+
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
 pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
@@ -93,22 +117,28 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
 }
 
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
-    workers()?;
-    let turned_down = || {
-        STATS[4].fetch_add(1, Relaxed);
-        None
-    };
-    let copy = crate::resource::host_copy(resource)?;
+    ASKED.fetch_add(1, Relaxed);
+    if workers().is_none() {
+        return why(0);
+    }
+    let Some(copy) = crate::resource::host_copy(resource) else { return why(1) };
     if copy.ahead.load(Relaxed) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        return match way.iter().find(|(serial, _)| *serial == copy.serial) {
+            Some((_, job)) => Some(Taken::Known(job.clone())),
+            None => why(2),
+        };
     }
     // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
     // none while commit is short.)
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
-    if !crate::residency::allow_staging_growth(false)
-        || BYTES.load(Relaxed) >= most
-        || copy.flags() & 0x7 != 0
+    if !crate::residency::allow_staging_growth(false) {
+        return why(3);
+    }
+    if BYTES.load(Relaxed) >= most {
+        return why(4);
+    }
+    if copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
         || copy.tiled.is_some()
@@ -117,10 +147,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || super::host_wrote(resource as usize)
         || crate::resource::alias_of(resource).is_some()
     {
-        return turned_down();
+        return why(5);
     }
     if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
-        return turned_down();
+        return why(2);
     }
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
@@ -129,7 +159,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
         copy.ahead.store(LISTED, Relaxed);
-        return turned_down();
+        return why(6);
     };
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);

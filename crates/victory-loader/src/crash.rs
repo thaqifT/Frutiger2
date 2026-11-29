@@ -123,6 +123,7 @@ pub fn report_crashes() {
     }
     // Read the switch now, not first inside a handler.
     unwind_checks_enabled();
+    skip_abort();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -474,6 +475,98 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// The title's own abort helper, which ends a run by writing a magic dword to
+/// address 0: `mov dword ptr [0], 0x4d8bd421`, eleven bytes. The store is
+/// followed immediately by the helper's ordinary epilogue (`add rsp, 0x48;
+/// ret`), so stepping over the store makes the helper return exactly as it
+/// would had it never decided to abort. Nothing else in the image writes that
+/// constant.
+///
+/// Five runs in ten ended here, always at the same address, with no line of
+/// ours and no line of the title's own output before it: the trap states that
+/// something was decided, never what. `VICTORY_SKIP_ABORT=1` steps over it and
+/// logs the registers and the stack walk of every one, which answers whether
+/// the title goes on (the decision was advisory) or dies elsewhere (it was a
+/// symptom, and the next fault names the cause).
+const TITLE_ABORT: [u8; 11] = [
+    0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d,
+];
+
+/// How many times the title's abort helper was stepped over.
+static ABORTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `VICTORY_SKIP_ABORT=1` steps over the title's abort helper. Read
+/// once: a handler must not take a lock or touch the environment.
+fn skip_abort() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_ABORT").is_some_and(|v| v == "1"))
+}
+
+/// Steps over the title's abort helper when that is what faulted, and says
+/// what the registers held: true if it did.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+unsafe fn skip_title_abort(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the system passes valid exception pointers.
+    unsafe {
+        if !skip_abort() {
+            return false;
+        }
+        let record = &*(*info).ExceptionRecord;
+        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION {
+            return false;
+        }
+        // A write (1), to address 0: the trap's own signature.
+        let p = record.ExceptionInformation;
+        if p[0] != 1 || p[1] != 0 {
+            return false;
+        }
+        let context = &mut *(*info).ContextRecord;
+        let at = context.Rip as usize;
+        // The CPU just fetched the instruction from this page, so it is
+        // readable; the eleven bytes must not run off its end.
+        if 0x1000 - (at & 0xfff) < TITLE_ABORT.len() {
+            return false;
+        }
+        if (at as *const [u8; 11]).read_unaligned() != TITLE_ABORT {
+            return false;
+        }
+        let n = ABORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        // The first few with their stack (the walk is the point); after that
+        // only the count, since a title that aborts every frame would
+        // otherwise fill the log with the same walk.
+        if n <= 5 || n.is_multiple_of(500) {
+            let frames: Vec<String> = unwind(*context)
+                .into_iter()
+                .map(|pc| locate(pc as usize))
+                .collect();
+            tracing::error!(
+                times = n,
+                at = %locate(at),
+                rax = format_args!("{:#x}", context.Rax),
+                rbx = format_args!("{:#x}", context.Rbx),
+                rcx = format_args!("{:#x}", context.Rcx),
+                rdx = format_args!("{:#x}", context.Rdx),
+                rsi = format_args!("{:#x}", context.Rsi),
+                rdi = format_args!("{:#x}", context.Rdi),
+                r8 = format_args!("{:#x}", context.R8),
+                r9 = format_args!("{:#x}", context.R9),
+                r10 = format_args!("{:#x}", context.R10),
+                r11 = format_args!("{:#x}", context.R11),
+                r12 = format_args!("{:#x}", context.R12),
+                r13 = format_args!("{:#x}", context.R13),
+                r14 = format_args!("{:#x}", context.R14),
+                r15 = format_args!("{:#x}", context.R15),
+                frames = %frames.join(" <- "),
+                "the title's abort helper stepped over (VICTORY_SKIP_ABORT=1): the run goes on"
+            );
+        }
+        context.Rip += TITLE_ABORT.len() as u64;
+        true
+    }
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
@@ -486,6 +579,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
+    if unsafe { skip_title_abort(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.

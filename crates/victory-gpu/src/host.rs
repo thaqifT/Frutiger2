@@ -351,6 +351,22 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
+    if us > 100_000 {
+        // One call of a tenth of a second or more: the frame it lands in
+        // pays it whole, and the pass cannot stop between two objects. The
+        // card's memory is said with it, and the empty blocks the pool is
+        // holding: a commit that must evict first is the cost, and `used`
+        // against `budget` says whether that is why.
+        let [budget, used] = host().and_then(|h| h.video_memory()).map_or([0, 0], |m| [m[0] >> 20, m[1] >> 20]);
+        let empty = crate::pool::texture_room() >> 20;
+        tracing::info!(
+            ms = us as f64 / 1000.0,
+            used_mb = used,
+            budget_mb = budget,
+            empty_pool_mb = empty,
+            "one object made resident took this long"
+        );
+    }
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RESIDENT[0].load(Ordering::Relaxed);
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
@@ -654,8 +670,11 @@ static TRAIL: Mutex<std::collections::VecDeque<(u64, u32, String)>> = Mutex::new
 /// of their own ([`TRAIL_SWEEPS`]) so they cannot evict them. The slow-frame
 /// dump asks a different question of the same ring — where a frame's five
 /// seconds went — and a 5 s frame evicts its own start at 256; 1,024 covers
-/// 6.8 s and costs 1,024 short strings.
-const TRAIL_MOST: usize = 1_024;
+/// 6.8 s and costs 1,024 short strings. The stage entries ([`Stages`]) put
+/// about fourteen more in per submission, so 1,024 held only about a second
+/// at 18 submissions a second; 4,096 covers a five-second frame with them and
+/// still costs nothing worth counting.
+const TRAIL_MOST: usize = 4_096;
 
 /// Routine churn that would otherwise fill [`TRAIL`]: staging buffers of
 /// textures let go, which happens on most submissions.
@@ -694,6 +713,25 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
     trail.push_back(entry);
 }
 
+/// [`crate::timeline::Span`], and a line in the trail at every stage.
+///
+/// The trail is what names a stall: the slow-frame dump finds the longest
+/// silence between two of its entries and prints what came either side. A
+/// prepare used to write nothing inside itself at all, so its whole 1.3-1.8 s
+/// reported as one silence between "submission N copied back" and "submission
+/// N sent", which says only that preparing was slow (vram4: 1338.8 ms of a
+/// 1537.7 ms frame; and 1779.6 ms of a 5106.4 ms frame). One entry per stage
+/// costs a lock and a format per stage — a few hundred a second — and names
+/// the stage instead.
+struct Stages(crate::timeline::Span);
+
+impl Stages {
+    fn next(&mut self, name: &'static str) {
+        self.0.next(name);
+        trail(|| name.to_owned());
+    }
+}
+
 /// [`trail`] for routine churn ([`TRAIL_SWEEPS`]), which must not push the
 /// submissions out of the ring.
 pub(crate) fn trail_sweep(what: impl FnOnce() -> String) {
@@ -717,6 +755,50 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
     SUBMITTING[0].store(phase, Ordering::Relaxed);
+}
+
+/// Where [`Batch::flush`] is ([`FLUSH_PHASES`]) and since when ([`now_us`]).
+///
+/// A wedge inside a flush writes nothing to the trail: `vram6` stopped between
+/// "submit: the last refreshes" and "submit: snapshots" and the trail could say
+/// no more than that, because those two stages are `flush`'s only entries and a
+/// stuck flush never reaches the second. The submitting thread says where it is
+/// as it goes instead, which costs two stores a step and is read only by a dump.
+static FLUSHING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`FLUSHING`]'s first word.
+const FLUSH_PHASES: [&str; 10] = [
+    "not in a flush",
+    "the textures due, one at a time",
+    "the textures due, on the threads beside",
+    "telling the copies that are as they were",
+    "one asking ahead for the copies' ranges",
+    "the copies on the threads beside (`wide_each`)",
+    "the copies as one job each (`wide_run`)",
+    "the copies one at a time",
+    "the end of the asking ahead",
+    "done",
+];
+
+/// Notes [`FLUSH_PHASES`]'s entry `phase` as what the submitting thread is at.
+fn flushing(phase: usize) {
+    FLUSHING[1].store(now_us(), Ordering::Relaxed);
+    FLUSHING[0].store(phase as u64, Ordering::Relaxed);
+}
+
+/// [`FLUSHING`], named and timed: what a freeze dump says about a stuck flush.
+fn flush_note(now: u64) -> String {
+    let phase = FLUSHING[0].load(Ordering::Relaxed) as usize;
+    let name = FLUSH_PHASES.get(phase).copied().unwrap_or("a phase not named");
+    let since = FLUSHING[1].load(Ordering::Relaxed);
+    if phase == 0 || since == 0 {
+        return String::new();
+    }
+    format!(
+        "; inside a flush: {name}, for {:.1} ms (the pool beside: {} jobs out)",
+        now.saturating_sub(since) as f64 / 1000.0,
+        crate::shadow::wide_outstanding(),
+    )
 }
 
 /// What was going on when the host device went: whether a submission was
@@ -917,6 +999,184 @@ const SLOW_LINES_MOST: u32 = 2_000;
 /// thirty submissions in it says what its end was doing rather than its start.
 const SLOW_TRAIL_MOST: usize = 12;
 
+/// Microseconds ([`now_us`]) at the last frame [`Meter::frame`] counted, and
+/// how many it has counted since the start: the freeze watchdog's two numbers.
+///
+/// The fault this is for freezes the title first — the caption stops on one
+/// number for some 30 s while the host keeps working — and then dies at
+/// `victory-image-b99f876b74d4a77f.dll+0x23cf683` writing through a null
+/// (`mfg1` at 102 s, `mfg2` at 259 s). The frame that would carry the fault
+/// never completes, so [`Meter::slow_frame`] can never fire for it and nothing
+/// is dumped at the one moment the answer is on the table. A thread that
+/// watches the gap between counted frames does not need the frame to end.
+static LAST_FRAME_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAMES_COUNTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Seconds without a counted frame that count as a freeze: `VICTORY_STALL_S`,
+/// 5 by default, `0` never. A world frame is 60-200 ms and the longest stall
+/// that ended in `slow5` was 2.4 s (a loading screen), so 5 s is past every
+/// pause that recovers and well inside the 30 s the crash freezes for.
+fn stall_after_s() -> u64 {
+    static S: OnceLock<u64> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_STALL_S")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5)
+    })
+}
+
+/// Seconds between dumps while one freeze lasts: `VICTORY_STALL_REPEAT_S`, 10
+/// by default. The fault comes some 30 s after the freeze begins, so the
+/// repeats are what say what the host was doing while the title was not
+/// presenting — the first dump can only say what it was doing when the frames
+/// stopped.
+fn stall_repeat_s() -> u64 {
+    static S: OnceLock<u64> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_STALL_REPEAT_S")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10)
+    })
+}
+
+/// Dumps one freeze makes: enough for a minute and a half at the default
+/// repeat, then silence (a title that is gone should not fill the log).
+const STALL_DUMPS_MOST: u32 = 8;
+
+/// Whether the watchdog dumps now: a gap of `gap` microseconds with no counted
+/// frame is a freeze, `since` microseconds have passed since the last dump of
+/// it (the first dump of a freeze needs none), and this freeze has made fewer
+/// than [`STALL_DUMPS_MOST`].
+fn dump_due(gap: u64, since: u64, quiet: u64, repeat: u64, dumped: u32) -> bool {
+    gap >= quiet && (dumped == 0 || since >= repeat) && dumped < STALL_DUMPS_MOST
+}
+
+/// What the host was doing when the frames stopped: the submitting thread's
+/// phase, whether the title's own thread still answers Windows, the lists, the
+/// retirements, and the live trail — the newest entries last, in seconds
+/// before the dump.
+///
+/// [`removal_context`] is the same shape for a device that went; this one is
+/// written by a thread of its own while the process is still alive, so it can
+/// be made more than once and says how long the silence has lasted.
+fn stall_lines(hwnd: HWND, quiet: std::time::Duration, which: u32) -> String {
+    use std::fmt::Write;
+    let now = now_us();
+    let ms = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
+    let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
+        0 => "between submissions (nothing of ours was running on the card)",
+        1 => "preparing a submission (nothing of ours was running on the card)",
+        2 => "waiting for the card to run a submission",
+        _ => "copying back what a submission wrote (nothing of ours was running on the card)",
+    };
+    // SAFETY: a query on the window we present to; it answers 0 for a handle
+    // that is gone rather than faulting.
+    let hung = !hwnd.is_invalid() && unsafe { IsHungAppWindow(hwnd) }.as_bool();
+    let mut text = format!(
+        "freeze {which} of at most {STALL_DUMPS_MOST}: no frame counted for {:.1} s, {} counted since the \
+         start; the title's window is {}; the submitting thread is {phase}, of {} lists, for {:.1} ms; lists \
+         started {} finished {}; objects let go at once {} and after a running submission {}; {} draws made \
+         since the start",
+        quiet.as_secs_f64(),
+        FRAMES_COUNTED.load(Ordering::Relaxed),
+        if hung {
+            "not answering Windows (the title's own thread is wedged)"
+        } else {
+            "still answering Windows"
+        },
+        SUBMITTING[1].load(Ordering::Relaxed),
+        ms(SUBMITTING[2].load(Ordering::Relaxed)),
+        STARTED.load(Ordering::Relaxed),
+        FINISHED.load(Ordering::Relaxed),
+        RETIREMENTS[0].load(Ordering::Relaxed),
+        RETIREMENTS[1].load(Ordering::Relaxed),
+        crate::draw::drawn(),
+    );
+    #[cfg(feature = "diagnostics")]
+    let _ = write!(text, "; the title is on frame {}", crate::frame::current());
+    let _ = write!(text, "{}", flush_note(now));
+    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = write!(
+        text,
+        "; the last {} things done to the host's objects, newest last:",
+        trail.len()
+    );
+    for (at, thread, what) in trail.iter() {
+        let _ = write!(
+            text,
+            "\n  {:.2} s before this dump, thread {thread}: {what}",
+            ms(*at) / 1000.0
+        );
+    }
+    drop(trail);
+    let sweeps = TRAIL_SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = write!(text, "; of the sweeps, the last {}:", sweeps.len());
+    for (at, what) in sweeps.iter() {
+        let _ = write!(text, "\n  {:.2} s before: {what}", ms(*at) / 1000.0);
+    }
+    text
+}
+
+/// Starts the freeze watchdog, once per process: a thread of ours
+/// ("victory-watch") that reads [`LAST_FRAME_US`] four times a second and, when
+/// the gap passes [`stall_after_s`], says what the host is doing — then again
+/// every [`stall_repeat_s`] until frames come back or the dumps run out.
+///
+/// It is a thread rather than a check in [`Meter::frame`] for the same reason
+/// [`meter_lines`] is: the thread that presents must never wait on the log,
+/// and more to the point the thread that presents is the one that has stopped.
+fn stall_watch(hwnd: HWND) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if stall_after_s() == 0 {
+        return;
+    }
+    // `HWND` is a raw pointer and so is not `Send`; the thread takes the
+    // handle's value and makes the handle again on its own side. A window
+    // destroyed under it answers the query as a window that is gone.
+    let raw = hwnd.0 as usize;
+    ONCE.call_once(move || {
+        let spawned = std::thread::Builder::new()
+            .name("victory-watch".into())
+            .spawn(move || {
+                let hwnd = HWND(raw as *mut _);
+                let quiet = stall_after_s().saturating_mul(1_000_000);
+                let repeat = stall_repeat_s().max(1).saturating_mul(1_000_000);
+                let mut dumped = 0u32;
+                let mut since = 0u64;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let at = LAST_FRAME_US.load(Ordering::Relaxed);
+                    // Nothing counted yet: the wait for the title to start is
+                    // not a freeze.
+                    if at == 0 {
+                        continue;
+                    }
+                    let gap = now_us().saturating_sub(at);
+                    if gap < quiet {
+                        // Frames are landing again; the next freeze gets its
+                        // own dumps.
+                        dumped = 0;
+                        since = 0;
+                        continue;
+                    }
+                    since = since.saturating_add(250_000);
+                    if !dump_due(gap, since, quiet, repeat, dumped) {
+                        continue;
+                    }
+                    dumped += 1;
+                    since = 0;
+                    let text = stall_lines(hwnd, std::time::Duration::from_micros(gap), dumped);
+                    tracing::error!("{text}");
+                }
+            });
+        if spawned.is_err() {
+            tracing::warn!("the freeze watchdog could not be started; a freeze will say nothing");
+        }
+    });
+}
+
 /// Microseconds the host's `Present` call itself has taken, since the start.
 /// Not swapped by the second's lines: a frame that spans a swap can still be
 /// asked how much of it went in `Present`. With two buffers, a capture tool in
@@ -942,15 +1202,50 @@ fn frame_counters() -> [u64; 8] {
     ]
 }
 
+/// The preparing's parts ([`SPLIT`]) as one frame sees them: the parts the
+/// frame-rate line reports, so a frame that stalls inside the preparing can
+/// name the part that took the seconds instead of only "preparing".
+#[cfg(feature = "diagnostics")]
+fn split_counters() -> [u64; 16] {
+    SPLIT.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn split_counters() -> [u64; 16] {
+    [0; 16]
+}
+
+/// What each part of [`SPLIT`] is, for the slow-frame dump. Part 10 is a
+/// count, not a time, and is left out of it.
+const SPLIT_NAMES: [&str; 16] = [
+    "asking the write watch",
+    "putting the title's bytes under flights' writes",
+    "the lists' steps",
+    "snapshots",
+    "copies in the card's memory",
+    "sending the lists",
+    "  of the lists' steps, the refreshes",
+    "  of the lists' steps, copies and fills",
+    "  of the asking, finding what to ask",
+    "  of the refreshes, one at a time before shader writes",
+    "",
+    "waiting for the submission lock",
+    "planning steps done on the card",
+    "waiting for flights",
+    "the heaps' records and what is swept",
+    "at the end, the heaps' records",
+];
+
 /// What the slow-frame dump keeps from one frame to the next: when the last
 /// counted frame ended, what the submitting thread had worked by then, how
-/// many draws had been made, the counters at that moment, and the lines it
-/// has left to say.
+/// many draws had been made, the counters at that moment, the preparing's
+/// parts at that moment, and the lines it has left to say.
 struct SlowFrame {
     at: std::time::Instant,
     worked: u64,
     drawn: u64,
     counters: [u64; 8],
+    split: [u64; 16],
     left: u32,
 }
 
@@ -961,6 +1256,7 @@ impl SlowFrame {
             worked: worked(),
             drawn: crate::draw::drawn(),
             counters: frame_counters(),
+            split: split_counters(),
             left: SLOW_LINES_MOST,
         }
     }
@@ -993,6 +1289,8 @@ fn slow_frame_lines(
     drew: u64,
     counters: [u64; 8],
     before: [u64; 8],
+    parts_now: [u64; 16],
+    parts_before: [u64; 16],
 ) -> Vec<String> {
     let ms = |us: u64| us as f64 / 1000.0;
     let split = |i: usize| (counters[i] >= before[i]).then(|| counters[i] - before[i]);
@@ -1048,6 +1346,26 @@ fn slow_frame_lines(
             SUBMITTING[1].load(Ordering::Relaxed)
         ),
     ];
+    // Which part of the preparing the frame spent its seconds in. The parts
+    // overlap (the refreshes are inside the lists' steps, the asking's
+    // finding inside the asking), so they are listed, not added up; a part
+    // the second's line swapped to zero under this frame has no delta and is
+    // left out rather than read as nothing.
+    {
+        let mut parts: Vec<String> = Vec::new();
+        for (i, name) in SPLIT_NAMES.iter().enumerate() {
+            if i == 10 || name.is_empty() {
+                continue;
+            }
+            let (now, was) = (parts_now[i], parts_before[i]);
+            if now > was && now - was >= 1000 {
+                parts.push(format!("{} {:.1} ms", name.trim(), ms(now - was)));
+            }
+        }
+        if !parts.is_empty() {
+            lines.push(format!("  of that preparing, by part: {}", parts.join(", ")));
+        }
+    }
     // The trail is written by the submitting thread as it goes, and its
     // entries carry when and on which thread. A stall inside one function
     // leaves no entry in it at all, so the dump names the longest silence
@@ -5407,7 +5725,7 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
-        let mut stage = crate::timeline::span("landing: what is to be looked through");
+        let mut stage = Stages(crate::timeline::span("landing: what is to be looked through"));
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -6097,7 +6415,7 @@ impl Host {
         if late {
             heap_pace::before_submission();
         }
-        let mut stage = crate::timeline::span("submit: the submission lock");
+        let mut stage = Stages(crate::timeline::span("submit: the submission lock"));
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
@@ -8888,7 +9206,14 @@ impl Batch {
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
-        crate::copystat::range(from, to - from, us, 0);
+        // What moved, not what was asked for: `to - from` is the span declared
+        // (the union of the ranges this batch wants of the shadow, gaps and
+        // all), and `shadow.update` takes only the pages that changed inside
+        // it. Booking the span made one 182 MB shadow read as 1,233 MB a frame
+        // while `PREPARING[1]` read 96 MB for the same work, and the two
+        // disagreed by the number of times the span was declared (6.8-9.1),
+        // not by anything the copy did.
+        crate::copystat::range(from, copied, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }
@@ -9163,6 +9488,7 @@ impl Batch {
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
         if self.due.len() < 2 || !wide_textures() {
+            flushing(1);
             self.due.drain(..).for_each(|staging| staging.refresh());
             return;
         }
@@ -9171,21 +9497,25 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
         let due = std::mem::take(&mut self.due);
+        flushing(2);
         crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }
 
     fn flush(&mut self) {
+        flushing(1);
         self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {
+            flushing(0);
             return;
         }
         #[cfg(feature = "diagnostics")]
         let (began, all) = (std::time::Instant::now(), self.refreshes.len());
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
+        flushing(0);
         #[cfg(feature = "diagnostics")]
         {
             SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -9213,6 +9543,7 @@ impl Batch {
         // Renderer port #6: looked at on the threads beside, below.
         let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= spread;
         if light && self.refreshes.len() <= FEW && !beside {
+            flushing(3);
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
@@ -9225,6 +9556,7 @@ impl Batch {
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
         if ahead {
+            flushing(4);
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
@@ -9253,6 +9585,7 @@ impl Batch {
                 // of generated rubbish. The pieces of one copy write disjoint
                 // bytes of it, which is all `update` asks.
                 const PIECE: usize = 4 << 20;
+                flushing(5);
                 let refreshes = std::mem::take(&mut self.refreshes);
                 let count = refreshes.len();
                 let threads = crate::shadow::wide_threads();
@@ -9289,16 +9622,19 @@ impl Batch {
                     .drain(..)
                     .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
                     .collect();
+                flushing(6);
                 crate::shadow::wide_run(jobs);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
+            flushing(7);
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
             }
         }
         if ahead {
+            flushing(8);
             crate::watch::ask_ahead_done();
         }
     }
@@ -9858,6 +10194,8 @@ impl Meter {
         let drew = drawn.saturating_sub(std::mem::replace(&mut self.slow.drawn, drawn));
         let counters = frame_counters();
         let before = std::mem::replace(&mut self.slow.counters, counters);
+        let split = split_counters();
+        let split_before = std::mem::replace(&mut self.slow.split, split);
         let threshold = slow_frame_ms();
         // The first frame is the wait for the title to start, not a stall.
         if threshold == 0 || self.frames == 0 || self.slow.left == 0 {
@@ -9866,7 +10204,7 @@ impl Meter {
         if drew < slow_frame_draws() || frame < std::time::Duration::from_millis(threshold) {
             return;
         }
-        let mut lines = slow_frame_lines(frame, worked.saturating_sub(was), drew, counters, before);
+        let mut lines = slow_frame_lines(frame, worked.saturating_sub(was), drew, counters, before, split, split_before);
         if lines.len() as u32 >= self.slow.left {
             lines.truncate(self.slow.left as usize);
             lines.push(format!(
@@ -9886,6 +10224,11 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        // The freeze watchdog's clock: the last frame counted, and how many.
+        // Written before anything that can wait, so a frame that never gets
+        // past this point still dates itself.
+        LAST_FRAME_US.store(now_us(), Ordering::Relaxed);
+        FRAMES_COUNTED.fetch_add(1, Ordering::Relaxed);
         self.slow_frame();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
@@ -10030,14 +10373,26 @@ impl Meter {
                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
                     let [same, parts, tails] =
                         [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
+                    // The wait a slot whose memory is not there takes: the
+                    // pass's own frame time, and the frames it lets such a
+                    // slot wait before looking again (`LOOK_AGAIN_MS` counted
+                    // into frames). The gap since the pass before it is the
+                    // frame's time only when one pass runs a frame.
+                    let [each, again, gap] = [
+                        crate::draw::FRAME_MS.load(Ordering::Relaxed),
+                        crate::draw::LOOK_AGAIN.load(Ordering::Relaxed),
+                        crate::draw::PASS_GAP_MS.load(Ordering::Relaxed),
+                    ];
                     tracing::info!(
                         "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest written {oldest} frames ago), \
-                         {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
+                         {away} waiting for their memory, {partly} uploaded in part; a slot with nothing to upload waits {again} frames \
+                         ({:.1} s) at {each} ms a frame, the pass before it {gap} ms back; since the start: {} slots found uploaded already by \
                          the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
                          {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
                          {} made slots found unmapped and made null",
+                        (again * each) as f64 / 1000.0,
                         crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
@@ -10283,6 +10638,8 @@ mod slow_frame_tests {
             1_400,
             counters,
             before,
+            [0; 16],
+            [0; 16],
         )
         .join("\n");
         assert!(text.contains("212.4 ms"), "{text}");
@@ -10324,6 +10681,8 @@ mod slow_frame_tests {
             1_400,
             counters,
             before,
+            [0; 16],
+            [0; 16],
         )
         .join("\n");
         assert!(
@@ -10339,6 +10698,57 @@ mod slow_frame_tests {
             !text.contains("in settling, read-backs and the tail"),
             "{text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    /// The watchdog's cadence: silent until the gap passes the threshold, one
+    /// dump per repeat, and it stops at the cap rather than filling the log.
+    #[test]
+    fn the_watchdog_dumps_once_a_repeat_until_its_cap() {
+        let (quiet, repeat) = (5_000_000, 10_000_000);
+        // 4.9 s: a long frame, not a freeze.
+        assert!(!dump_due(4_900_000, 0, quiet, repeat, 0));
+        // 5.0 s: the first dump, with no wait for a repeat behind it.
+        assert!(dump_due(5_000_000, 0, quiet, repeat, 0));
+        // Still frozen a second later: nothing said until the repeat is up.
+        assert!(!dump_due(6_000_000, 1_000_000, quiet, repeat, 1));
+        assert!(dump_due(15_000_000, 10_000_000, quiet, repeat, 1));
+        // The cap is the cap.
+        assert!(!dump_due(300_000_000, 60_000_000, quiet, repeat, STALL_DUMPS_MOST));
+        assert!(dump_due(
+            300_000_000,
+            60_000_000,
+            quiet,
+            repeat,
+            STALL_DUMPS_MOST - 1
+        ));
+    }
+
+    /// The dump names the silence, the frames counted, the title's window and
+    /// what the submitting thread was doing — the four things the crash has
+    /// never had a line about. An invalid handle (the test's) skips the query
+    /// and reads as answering.
+    #[test]
+    fn a_freeze_dump_names_the_silence_and_the_host() {
+        FRAMES_COUNTED.store(42, Ordering::Relaxed);
+        let text = stall_lines(HWND::default(), std::time::Duration::from_millis(7_500), 2);
+        assert!(text.contains("freeze 2 of at most 8"), "{text}");
+        assert!(text.contains("no frame counted for 7.5 s"), "{text}");
+        assert!(text.contains("42 counted since the start"), "{text}");
+        assert!(text.contains("still answering Windows"), "{text}");
+        assert!(
+            text.contains("the submitting thread is between submissions"),
+            "{text}"
+        );
+        assert!(
+            text.contains("things done to the host's objects, newest last:"),
+            "{text}"
+        );
+        assert!(text.contains("of the sweeps, the last"), "{text}");
     }
 }
 
@@ -10681,6 +11091,9 @@ impl Host {
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
+            // From here on there is a window to be frozen on: the watchdog
+            // says what the host was doing if the frames stop being counted.
+            stall_watch(hwnd);
             Ok(Presenter {
                 swap_chain,
                 width,

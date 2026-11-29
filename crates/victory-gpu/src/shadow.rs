@@ -1652,11 +1652,50 @@ pub(crate) fn wide_outstanding() -> usize {
     OUTSTANDING.load(Ordering::Relaxed)
 }
 
+thread_local! {
+    /// Whether this thread is already running a job a [`wide`] posted.
+    ///
+    /// [`wide`] waits for every job it posts, and it posts to a pool whose
+    /// threads are all inside the outer call whenever a job nests another
+    /// group. A nested `wide` that posted would then wait for threads that
+    /// cannot come free until it returns, and the two wait on each other for
+    /// ever. `Shadow::take_all` nests exactly that way: it runs inside a
+    /// `wide_each` job and calls its own `wide_each` for long runs, which is
+    /// some 4 MB of the big heap's copy in each of fourteen refreshes a
+    /// frame. This is what keeps that from wedging the pool.
+    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets [`IN_WIDE`] for as long as it is alive, and puts back what was there.
+struct InsideWide(bool);
+
+impl InsideWide {
+    fn new() -> Self {
+        Self(IN_WIDE.replace(true))
+    }
+}
+
+impl Drop for InsideWide {
+    fn drop(&mut self) {
+        IN_WIDE.set(self.0);
+    }
+}
+
+/// How long a group of jobs may go unfinished before it says so. A group that
+/// never finished used to hang the title with no line to say where; naming it
+/// turns a wedge into a measured stall the log already knows how to dump.
+const WIDE_STALL: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
+#[track_caller]
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    let at = std::panic::Location::caller();
+    // A group from inside one of our own jobs runs here: the pool is the
+    // outer group's, and every thread of it is waiting for this call.
+    if jobs.len() < 2 || IN_WIDE.with(std::cell::Cell::get) {
         for job in jobs {
+            let _inside = InsideWide::new();
             job();
         }
         return;
@@ -1671,6 +1710,7 @@ fn wide(jobs: Vec<Job>) {
             workers.there.fetch_add(1, Ordering::AcqRel);
             OUTSTANDING.fetch_add(1, Ordering::Relaxed);
             queue.push_back(Box::new(move || {
+                let _inside = InsideWide::new();
                 job();
                 OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1687,6 +1727,7 @@ fn wide(jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
+                let _inside = InsideWide::new();
                 job()
             }
             None => break,
@@ -1694,13 +1735,29 @@ fn wide(jobs: Vec<Job>) {
     }
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stalled = 0u64;
     while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        let (guard, timeout) = left
+            .1
+            .wait_timeout(n, WIDE_STALL)
+            .unwrap_or_else(|e| e.into_inner());
+        n = guard;
+        if timeout.timed_out() && *n > 0 {
+            stalled += WIDE_STALL.as_secs();
+            tracing::error!(
+                left = *n,
+                outstanding = OUTSTANDING.load(Ordering::Relaxed),
+                seconds = stalled,
+                caller = %format!("{}:{}", at.file(), at.line()),
+                "a group of jobs has not finished: the threads beside cannot come free"
+            );
+        }
     }
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
+#[track_caller]
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
@@ -1708,6 +1765,7 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+#[track_caller]
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
@@ -1940,9 +1998,50 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_threads};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A group started from inside one of our own jobs runs its jobs here.
+    ///
+    /// A nested group that posted instead would wait for the outer group's
+    /// threads, and every one of them is waiting for it: neither finishes.
+    /// `Shadow::take_all` nests exactly that way, from a job of the group the
+    /// host's submission spreads its refreshes over.
+    #[test]
+    fn a_group_inside_a_job_finishes_instead_of_waiting_for_itself() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Enough outer jobs that the pool is certainly all inside them.
+        let outer = 5 * (wide_threads() + 1);
+        std::thread::spawn(move || {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let jobs: Vec<Job> = (0..outer)
+                .map(|_| {
+                    let ran = ran.clone();
+                    Box::new(move || {
+                        let inner = Arc::new(AtomicUsize::new(0));
+                        let nested: Vec<Job> = (0..6)
+                            .map(|_| {
+                                let inner = inner.clone();
+                                Box::new(move || {
+                                    inner.fetch_add(1, Ordering::Relaxed);
+                                }) as Job
+                            })
+                            .collect();
+                        wide(nested);
+                        assert_eq!(inner.load(Ordering::Relaxed), 6, "every nested job ran");
+                        ran.fetch_add(1, Ordering::Relaxed);
+                    }) as Job
+                })
+                .collect();
+            wide(jobs);
+            let _ = tx.send(ran.load(Ordering::Relaxed));
+        });
+        let done = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("a nested group finished rather than waiting for itself");
+        assert_eq!(done, outer, "every outer job ran");
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.

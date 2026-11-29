@@ -22,9 +22,9 @@ pub struct PreparedImage {
     pub bytes: Vec<u8>,
     /// BLAKE3 of the original bytes: identifies the exact build.
     pub original_hash: blake3::Hash,
-    /// Whether the title's GPU-location watchdog's kill branch was stepped
-    /// over ([`WATCHDOG_SITE`]).
-    pub watchdog_skipped: bool,
+    /// Whether the title's self-kill sites were defused ([`ABORT_SITES`]): how
+    /// many of the three landed.
+    pub aborts_defused: u8,
 }
 
 impl PreparedImage {
@@ -109,66 +109,124 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         }
     }
 
-    // The watchdog's kill branch, last: it reads the finished copy and is the
-    // only change made to code rather than to a header field.
-    let watchdog_skipped = skip_watchdog_enabled() && skip_watchdog(&mut bytes);
+    // The self-kill sites, last: they read the finished copy and are the only
+    // changes made to code rather than to a header field.
+    let aborts_defused = if skip_abort_enabled() {
+        defuse_aborts(&mut bytes)
+    } else {
+        0
+    };
 
     Ok(PreparedImage {
         info,
         bytes,
         original_hash: blake3::hash(original),
-        watchdog_skipped,
+        aborts_defused,
     })
 }
 
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
 
-/// The title's GPU-location watchdog, and the branch that ends the run when it
-/// trips.
+/// The title's self-kill, in three parts.
 ///
-/// `+0x2215a60` is a timer callback: it sleeps a second, then walks 64 slots of
-/// up to eight entries each (`+0x6844a20`) and compares each entry's age,
-/// scaled, against a deadline of 300 (`+0x6159e20`). An entry past it calls the
-/// fatal reporter at `+0x23cf620`, which logs the tag "GPU Loc Sig" and writes
-/// `0x4d8bd421` to address 0.
+/// **The watchdog.** `+0x2215a60` is a timer callback: it sleeps a second, then
+/// walks 64 slots of up to eight entries each (`+0x6844a20`) and compares each
+/// entry's age, scaled, against a deadline of 300 (`+0x6159e20`). An entry past
+/// it is reported and the run ends.
+///
+/// **The reporter.** `+0x23cf620` builds a tag, calls `+0x2215950` to log it,
+/// and then writes `0x4d8bd421` to address 0. The store is 11 bytes and is
+/// followed by `add rsp, 48h ; ret`, so replacing it with nops makes the
+/// reporter *return*.
+///
+/// **The caller's own store.** `+0x2215c35`, immediately after `call rax`
+/// returns, writes 0 to address 0 as well. This one is followed by `int3` at
+/// `+0x2215c40`, so nops would land on the breakpoint - that is what turned an
+/// earlier attempt at this into a hang. It becomes a jump to `+0x2215c41`,
+/// which is the loop's own continue.
+///
+/// Both stores have to go. Defusing only the reporter returns into the caller's
+/// store and dies there instead; defusing only the caller never gets control,
+/// because the reporter has already written to address 0.
 ///
 /// That is a smoke alarm, not the fire: it fires when one of the title's own
 /// waits has been outstanding far too long, and on this port that wait is a
 /// stall in the host's GPU path. Dying there buys nothing - the run is already
-/// lost - and it destroys the log that would have named the stall. So the
-/// branch is stepped over (`VICTORY_SKIP_WATCHDOG=0` keeps the title's own
-/// behaviour).
+/// lost - and it destroys the log that would have named the stall.
+/// `VICTORY_DEFUSE_ABORT=0` keeps the title's own behaviour.
 ///
-/// Only the branch is touched. `jae` at `+0x2215bdc` jumps to `+0x2215c0c`;
-/// falling through runs `inc rdi` at `+0x2215bde`, which is the loop's own
-/// continue. The two `mov dword [0], ...` stores are left alone: the one at
-/// `+0x2215c35` is followed by `int3` at `+0x2215c40`, so nop-ing the store
-/// lands on the breakpoint instead of past it, which is what turned an earlier
-/// attempt at this into a hang.
-const WATCHDOG_SITE: &[u8] = &[
-    0x84, 0xc0, // test al, al            - the feature gate's answer
-    0x74, 0x06, // je +6                  - 0: the check is off, skip it
-    0xc5, 0x78, 0x2e, 0xc7, // vcomiss xmm0, xmm7     - the age against the deadline
-    0x73, 0x2e, // jae +0x2e              - past it: to the reporter
+/// Every site is matched whole and must appear exactly once in the image. A
+/// site that is missing or ambiguous is left alone rather than guessed at.
+const ABORT_SITES: [&[u8]; 3] = [
+    // The watchdog's decision: the feature gate's answer, then the age against
+    // the deadline. Only the last two bytes (`jae`) are rewritten.
+    &[
+        0x84, 0xc0, // test al, al           - the gate's answer
+        0x74, 0x06, // je +6                 - 0: the check is off, skip it
+        0xc5, 0x78, 0x2e, 0xc7, // vcomiss xmm0, xmm7    - the age against the deadline
+        0x73, 0x2e, // jae +0x2e             - past it: report and die
+    ],
+    // The reporter's kill: `mov dword [0], 4d8bd421h` then `add rsp, 48h ; ret`.
+    // All 11 store bytes become nops, so it falls through to its own return.
+    &[
+        0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d, // the store
+        0x48, 0x83, 0xc4, 0x48, // add rsp, 48h
+        0xc3, // ret
+    ],
+    // The caller's kill: `mov dword [0], 0` then `int3`.
+    &[
+        0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // the store
+        0xcc, // int3
+    ],
 ];
 
-/// Whether the watchdog's branch is stepped over: on unless
-/// `VICTORY_SKIP_WATCHDOG=0` asks for the title's own behaviour.
-fn skip_watchdog_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_WATCHDOG").is_none_or(|v| v != "0"))
+/// What replaces a site: where in the site it goes, and the bytes.
+fn abort_replacement(index: usize, site: &[u8]) -> Option<(usize, Vec<u8>)> {
+    match index {
+        // jae -> two nops: fall through to `inc rdi`, the loop's continue.
+        // It is the last instruction of the pattern, so it goes at the end.
+        0 => Some((site.len() - 2, vec![0x90, 0x90])),
+        // The store -> nops: fall through to `add rsp, 48h ; ret`.
+        1 => Some((0, vec![0x90; 11])),
+        // The store -> `jmp +7` (to the byte past the int3) and six nops.
+        2 => {
+            // The jump is relative to the end of its own five bytes, and it has
+            // to clear the whole site: the last byte of the signature is the
+            // `int3` it must land past.
+            let rel = i32::try_from(site.len() - 5).ok()?;
+            let mut out = vec![0xe9];
+            out.extend_from_slice(&rel.to_le_bytes());
+            out.extend_from_slice(&[0x90; 6]);
+            Some((0, out))
+        }
+        _ => None,
+    }
 }
 
-/// Steps over the watchdog's kill branch in `bytes`, if this build has it
-/// exactly once. Returns whether it did.
-fn skip_watchdog(bytes: &mut [u8]) -> bool {
-    let Some(at) = unique_site(bytes, WATCHDOG_SITE) else {
-        return false;
-    };
-    let branch = at + WATCHDOG_SITE.len() - 2;
-    bytes[branch..branch + 2].copy_from_slice(&[0x90, 0x90]);
-    true
+/// Whether the title's self-kill is defused: on unless `VICTORY_DEFUSE_ABORT=0`
+/// asks for the title's own behaviour.
+fn skip_abort_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DEFUSE_ABORT").is_none_or(|v| v != "0"))
+}
+
+/// Defuses the self-kill in `bytes`, site by site, and returns how many of the
+/// three landed.
+fn defuse_aborts(bytes: &mut [u8]) -> u8 {
+    let mut done = 0;
+    for (i, site) in ABORT_SITES.iter().enumerate() {
+        let Some(at) = unique_site(bytes, site) else {
+            continue;
+        };
+        let Some((offset, replacement)) = abort_replacement(i, site) else {
+            continue;
+        };
+        let to = at + offset;
+        bytes[to..to + replacement.len()].copy_from_slice(&replacement);
+        done += 1;
+    }
+    done
 }
 
 /// The one offset at which `needle` appears in `hay`, if it appears exactly
@@ -252,30 +310,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn steps_over_the_watchdogs_branch_and_nothing_else() {
-        let mut bytes = vec![0u8; 0x40];
-        bytes[0x10..0x10 + WATCHDOG_SITE.len()].copy_from_slice(WATCHDOG_SITE);
-        assert!(skip_watchdog(&mut bytes));
-        let branch = 0x10 + WATCHDOG_SITE.len() - 2;
-        assert_eq!(&bytes[branch..branch + 2], &[0x90, 0x90], "the jae is two nops");
-        assert_eq!(
-            &bytes[0x10..branch],
-            &WATCHDOG_SITE[..WATCHDOG_SITE.len() - 2],
-            "the gate and the compare are untouched"
-        );
-        assert_eq!(bytes[branch + 2], 0, "nothing past the branch is touched");
+    fn defuses_the_three_kill_sites_and_nothing_else() {
+        // Each site on its own, in a buffer with room around it.
+        let mut bytes = vec![0xccu8; 0x100];
+        let mut at = 0x10;
+        for site in ABORT_SITES {
+            bytes[at..at + site.len()].copy_from_slice(site);
+            at += site.len() + 8;
+        }
+        assert_eq!(defuse_aborts(&mut bytes), 3, "all three land");
 
-        // Two sites make it ambiguous, and an ambiguous patch lands nowhere.
-        let mut twice = vec![0u8; 0x80];
-        twice[0x10..0x10 + WATCHDOG_SITE.len()].copy_from_slice(WATCHDOG_SITE);
-        twice[0x40..0x40 + WATCHDOG_SITE.len()].copy_from_slice(WATCHDOG_SITE);
-        assert!(!skip_watchdog(&mut twice));
-        assert_eq!(&twice[0x10..0x10 + WATCHDOG_SITE.len()], WATCHDOG_SITE);
-        assert_eq!(&twice[0x40..0x40 + WATCHDOG_SITE.len()], WATCHDOG_SITE);
+        let mut at = 0x10;
+        for (i, site) in ABORT_SITES.iter().enumerate() {
+            let (offset, want) = abort_replacement(i, site).expect("every site has a replacement");
+            let to = at + offset;
+            assert_eq!(&bytes[to..to + want.len()], &want[..], "site {i}");
+            // The bytes of the site the replacement does not cover are as they were.
+            for k in 0..site.len() {
+                if k < offset || k >= offset + want.len() {
+                    assert_eq!(bytes[at + k], site[k], "site {i} byte {k}");
+                }
+            }
+            at += site.len() + 8;
+        }
 
-        // A build without the site is left alone rather than guessed at.
+        // The watchdog's branch falls through to `inc rdi`.
+        let branch = 0x10 + ABORT_SITES[0].len() - 2;
+        assert_eq!(&bytes[branch..branch + 2], &[0x90, 0x90]);
+
+        // The reporter's store becomes nops, so it reaches `add rsp, 48h ; ret`.
+        let report = 0x10 + ABORT_SITES[0].len() + 8;
+        assert_eq!(&bytes[report..report + 11], &[0x90; 11]);
+        assert_eq!(&bytes[report + 11..report + 16], &[0x48, 0x83, 0xc4, 0x48, 0xc3]);
+
+        // The caller's store jumps over its own `int3`: +7 from the end of the
+        // five-byte jump lands on the byte after it.
+        let caller = report + ABORT_SITES[1].len() + 8;
+        assert_eq!(&bytes[caller..caller + 5], &[0xe9, 0x07, 0x00, 0x00, 0x00]);
+        assert_eq!(&bytes[caller + 5..caller + 11], &[0x90; 6]);
+        assert_eq!(bytes[caller + 11], 0xcc, "the int3 is still there, and skipped");
+        let target = caller + 5 + 7;
+        assert_eq!(target, caller + 12, "the jump lands past the int3");
+        assert_eq!(bytes[target], 0xcc, "the byte after the site is untouched");
+
+        // A site that appears twice is ambiguous, and an ambiguous site lands
+        // nowhere: the other two still do.
+        let mut twice = vec![0xccu8; 0x100];
+        twice[0x10..0x10 + ABORT_SITES[0].len()].copy_from_slice(ABORT_SITES[0]);
+        twice[0x40..0x40 + ABORT_SITES[0].len()].copy_from_slice(ABORT_SITES[0]);
+        twice[0x70..0x70 + ABORT_SITES[1].len()].copy_from_slice(ABORT_SITES[1]);
+        assert_eq!(defuse_aborts(&mut twice), 1, "only the reporter landed");
+        assert_eq!(&twice[0x10..0x10 + ABORT_SITES[0].len()], ABORT_SITES[0]);
+        assert_eq!(&twice[0x40..0x40 + ABORT_SITES[0].len()], ABORT_SITES[0]);
+
+        // A build without any of them is left alone rather than guessed at.
         let mut other = vec![0xccu8; 0x40];
-        assert!(!skip_watchdog(&mut other));
+        assert_eq!(defuse_aborts(&mut other), 0);
         assert!(other.iter().all(|&b| b == 0xcc));
     }
 

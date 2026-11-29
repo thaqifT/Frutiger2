@@ -65,8 +65,11 @@ pub fn run(
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
-    if prepared.watchdog_skipped {
-        println!("watchdog       the title's GPU-location kill branch is stepped over (VICTORY_SKIP_WATCHDOG=0 keeps it)");
+    if prepared.aborts_defused > 0 {
+        println!(
+            "self-kill      {} of 3 sites defused; the run continues instead of dying (VICTORY_DEFUSE_ABORT=0 keeps the title's own behaviour)",
+            prepared.aborts_defused
+        );
     }
 
     let images = cfg.cache_subdir("images")?;

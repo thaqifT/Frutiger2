@@ -463,6 +463,9 @@ extern "C" fn ffxCreateContext(
         tracing::error!(code, render = ?upscale.max_render, output = ?upscale.max_output, flags = format_args!("{:#x}", upscale.flags), "FidelityFX: the host refused the title's upscaler");
         return code;
     }
+    // Frame generation's context is made from the same flags and the same
+    // largest render size (`VICTORY_FRAMEGEN=1`; nothing happens without it).
+    victory_gpu::framegen::upscale_context(upscale.flags, upscale.max_render);
     let mut version = ProviderVersion {
         header: Header {
             kind: GET_PROVIDER_VERSION,
@@ -736,6 +739,31 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        // Frame generation is fed by this upscale: its depth, its motion
+        // vectors, its jitter and its camera, on the same list and in the
+        // state the upscale left them (`VICTORY_FRAMEGEN=1`; nothing happens
+        // without it).
+        let feed = |index: usize| victory_gpu::framegen::Resource {
+            resource: dispatch.resources[index].resource,
+            description: dispatch.resources[index].description,
+            state: dispatch.resources[index].state,
+        };
+        victory_gpu::framegen::prepare(
+            dispatch.list,
+            feed(1),
+            feed(2),
+            dispatch.jitter,
+            dispatch.motion_scale,
+            dispatch.render_size,
+            f32::from_bits(dispatch.settings[2]),
+            dispatch.settings[4] != 0,
+            [
+                f32::from_bits(dispatch.settings[5]),
+                f32::from_bits(dispatch.settings[6]),
+                f32::from_bits(dispatch.settings[7]),
+                f32::from_bits(dispatch.settings[8]),
+            ],
+        );
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,

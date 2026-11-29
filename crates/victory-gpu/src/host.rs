@@ -10065,6 +10065,18 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// Presents go through AMD's frame generation swap chain ([`crate::framegen`],
+    /// `VICTORY_FRAMEGEN=1`).
+    framegen: bool,
+}
+
+/// The picture's area in the back buffer, which frame generation works on
+/// instead of black bars around it (klbf's `image_rect`). Our swap chain is
+/// made with `DXGI_SCALING_STRETCH` at the size of the picture the title
+/// presents, so whatever it presents fills the buffer: there are no bars, and
+/// the whole back buffer is the picture.
+pub(crate) fn image_rect() -> Option<[u32; 4]> {
+    None
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -11038,7 +11050,16 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             let presenting = std::time::Instant::now();
+            // Frame generation: AMD's swap chain interpolates this frame from
+            // the one before it when an upscale prepared it, so it is given no
+            // do-not-wait flag.
+            if p.framegen {
+                crate::framegen::before_present();
+            }
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if p.framegen {
+                crate::framegen::after_present(p.swap_chain.GetLastPresentCount().ok());
+            }
             PRESENT_US.fetch_add(presenting.elapsed().as_micros() as u64, Ordering::Relaxed);
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
@@ -11081,9 +11102,21 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let made = if crate::framegen::on() {
+                crate::framegen::swap_chain(hwnd, &desc, &factory, &self.queue)
+            } else {
+                None
+            };
+            let framegen = made.is_some();
+            let swap_chain = match made {
+                Some(chain) => chain,
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
+            if framegen {
+                crate::framegen::display(width, height, format.0);
+            }
             if crate::switch::on("VICTORY_FULLSCREEN") {
                 fullscreen_window(hwnd, width, height);
             }
@@ -11105,6 +11138,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                framegen,
             })
         }
     }

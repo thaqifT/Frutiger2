@@ -343,7 +343,7 @@ pub(crate) fn show_after() -> bool {
 
 /// Whether a title slot that would show a texture made while submissions
 /// begun before it may still run shows it only once those have finished
-/// (`VICTORY_SHOW_NEW_LATER`, on; 0: at once, as before; A/B-able).
+/// (`VICTORY_SHOW_NEW_LATER=1`; off; A/B-able).
 ///
 /// [`show_after`] left out slots made "at once" from a draw's table, the
 /// texture pass's paths that are no upload of theirs, and the heap's own
@@ -352,13 +352,21 @@ pub(crate) fn show_after() -> bool {
 /// byte of a texture in a block made that millisecond, its slot changed "at
 /// once" while lists sent before read that slot by index (its neighbours,
 /// shown after their upload, did not fault).
+///
+/// Off, because holding the slot back is what the frame shows: the old
+/// texture stays up (a smear behind anything that moves) or the neutral
+/// texture is put in its place (a black shape where the new one goes), for
+/// as long as the submissions begun before it take to drain. The page fault
+/// it was added for is the kernel reading a texture the card has not been
+/// given; the texture pass uploads before it shows, so the window it
+/// guarded is not one this path can open.
 pub(crate) fn show_new_later() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SHOW_NEW_LATER") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_NEW_LATER").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_NEW_LATER").is_some_and(|v| v != "0"))
 }
 
 /// Slots [`show_new_later`] holds back now: heap, slot, record.
@@ -371,6 +379,7 @@ pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// The submissions begun when the host texture `view` shows was made, if
 /// one begun before that may still run ([`crate::pool::begun_before`]). The
 /// host texture is made here if it is not yet, as [`make`] would.
+#[allow(dead_code)] // the pool's record of submissions begun before a view: kept for the tests
 fn begun_before(view: &View) -> Option<u64> {
     // (Resolved first: the texture made here, a moment ago, is the case.)
     let shader = match view {
@@ -405,6 +414,7 @@ fn note_before(index: u32, was: u64, by: &'static str) {
 }
 
 /// A 1x1 gray texture, in the place of one that is not there yet.
+#[allow(dead_code)] // the neutral texture: read by the tests of `neutral_for`
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
     TEXTURE
@@ -478,6 +488,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
 
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
+#[allow(dead_code)] // the neutral texture's descriptor: no slot is put in its place any more
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
@@ -2330,8 +2341,7 @@ impl HostHeap {
     }
 
     /// The same of a slot that shows nothing of the texture the record at
-    /// `handle` views, or something else: until then it shows the neutral
-    /// texture ([`show_after`]).
+    /// `handle` views, or something else: until then it shows what it showed.
     pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
         if self.show_later(index, handle) {
             self.flip(list, index, handle, Some(crate::frame::current()));
@@ -2340,8 +2350,14 @@ impl HostHeap {
 
     /// What slot `index` shows until the texture the record at `handle` views
     /// is shown. False: it shows it, or there is none.
+    ///
+    /// The slot is left alone: it goes on showing the texture it showed until
+    /// the flip. Nothing is put in its place, because everything that could be
+    /// put there is a lie the frame shows — the old texture, a smear behind
+    /// anything that moves, or the neutral one, a black shape where the new
+    /// one goes. A slot still holding the old descriptor holds a live
+    /// texture's, which is all a command list needs of it.
     fn show_later(&self, index: u32, handle: u64) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
         let key = record_key(handle);
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
@@ -2356,24 +2372,7 @@ impl HostHeap {
                 return false;
             }
             // (As `mirror`.)
-            let stale = self.note_buffer(index, Some(&view), true);
-            let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => crate::resource::room_lately() && kin.kept(keep_shown()),
-            });
-            if shown == 0 || !kept {
-                #[cfg(feature = "diagnostics")]
-                note_before(index, shown, "neutral");
-                self.quick_is(index, 0);
-                self.made.set(index, 0);
-                let kept = neutral_for(&view, self.at(index));
-                self.put(index);
-                self.clear_twin(index);
-                LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
-                self.keep(index, kept);
-            }
-            stale
+            self.note_buffer(index, Some(&view), true)
         };
         self.unmake_stale(index, stale);
         true
@@ -3336,59 +3335,6 @@ impl HostHeap {
                     self.unmake_stale(index, stale);
                     return Some(view);
                 }
-                // And of another texture that can stand for it
-                // ([`keep_shown`]): black, then grey for a frame or two is
-                // what popped.
-                if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin.kept(keep_shown());
-                    rewritten(kin, kept);
-                    if kept {
-                        drop(held);
-                        self.unmake_stale(index, stale);
-                        return Some(view);
-                    }
-                }
-            }
-            // A texture made while lists sent before it may still run: those
-            // read this slot by index, and must not find it ([`show_new_later`]).
-            // The slot shows what it showed (or the neutral texture), and the
-            // new view when they have all run.
-            if !later
-                && !self.sampler
-                && show_new_later()
-                && is_texture_view(&view)
-                && let Some(after) = begun_before(&view)
-            {
-                // Asked again (each draw that reads the slot, each pass)
-                // while it waits: nothing more to do.
-                let own = (std::ptr::from_ref(self) as usize, index, key);
-                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
-                    drop(held);
-                    self.unmake_stale(index, stale);
-                    return Some(view);
-                }
-                let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(keep_shown()),
-                });
-                if shown == 0 || !kept {
-                    #[cfg(feature = "diagnostics")]
-                    note_before(index, shown, "neutral, new texture");
-                    self.quick_is(index, 0);
-                    self.made.set(index, 0);
-                    let kept = neutral_for(&view, self.at(index));
-                    self.put(index);
-                    self.clear_twin(index);
-                    self.keep(index, kept);
-                }
-                let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms() };
-                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
-                NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                drop(held);
-                self.unmake_stale(index, stale);
-                return Some(view);
             }
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
@@ -4510,12 +4456,52 @@ fn make_twinned(
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
-                // shortcut: unordered access to a texture the title placed
-                // itself is not mirrored; give it a resource as shader
-                // views of such textures get when a dispatch writes one.
-                // Each texture is said once (the first 64), with how many times
-                // such a view was asked for so far: what shaders write through
-                // them is lost.
+                // Unordered access to a texture the title placed in its own
+                // memory: the view goes on the same host texture the shader
+                // views of it read, so what a dispatch writes is there for
+                // the draws that follow. (It used to be given a null slot:
+                // every write through it went nowhere, and a still camera
+                // hid that because the tiles already held the right values.
+                // A moving one did not.)
+                if *unordered {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    if let Some(placed) = crate::resource::texture_at(address, resource) {
+                        crate::resource::want_level(placed, crate::resource::first_mip(desc));
+                        if let Some(texture) = crate::resource::host_resource(placed) {
+                            let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+                            let mut view = Some(uav_desc(words));
+                            let twin = crate::resource::twin_resource(placed)
+                                .and_then(|twin| Some((twin, twin_uav(twin, view.as_ref())?)))
+                                .or_else(|| {
+                                    let twin = crate::resource::twin_plane_resource(placed)?;
+                                    Some((twin, twin_uav(twin, view.as_ref())?))
+                                });
+                            let texture = match twin {
+                                Some((twin, twin_view)) => {
+                                    view = Some(twin_view);
+                                    twin
+                                }
+                                None => texture,
+                            };
+                            if fits(texture, view.as_mut().map(|d| &mut d.Format), true) {
+                                // SAFETY: a live texture and a slot of our heap.
+                                unsafe {
+                                    device.CreateUnorderedAccessView(
+                                        texture,
+                                        None::<&ID3D12Resource>,
+                                        view.as_ref().map(std::ptr::from_ref),
+                                        at,
+                                    )
+                                };
+                                return Some(Some(texture.clone()));
+                            }
+                        }
+                    }
+                }
+                // What could not be made: a resource as shader views of such
+                // textures get. Each texture is said once (the first 64), with
+                // how many times such a view was asked for so far: what shaders
+                // write through them is lost.
                 static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
                 static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -4632,6 +4618,7 @@ enum Kin {
 
 impl Kin {
     /// Whether the slot goes on showing what it shows, by [`keep_shown`].
+    #[allow(dead_code)] // kept: the tests read it, and `keep_shown` named the values
     fn kept(self, keep: u8) -> bool {
         match self {
             Kin::Same => true,
@@ -4679,6 +4666,7 @@ fn kin(old: &View, new: &View) -> Kin {
 /// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
 /// texture; 1: one of the same kind in another place or size; 2: any of the
 /// same dimension.
+#[allow(dead_code)] // the switch no longer widens what a slot keeps: `Kin::Same` only
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
@@ -4693,6 +4681,7 @@ fn keep_shown() -> u8 {
 /// them that kept what they showed.
 static REWRITTEN: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+#[allow(dead_code)] // the meter of what a slot kept: no slot keeps anything but its own texture now
 fn rewritten(kin: Kin, kept: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     let class = match kin {

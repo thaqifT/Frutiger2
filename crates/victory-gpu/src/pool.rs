@@ -645,6 +645,7 @@ static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a texture was made in a block while a submission begun before
 /// it may still run ([`begun_before`]).
+#[allow(dead_code)] // was asked of a slot's new texture: no slot is held back now
 pub(crate) fn any_unseen() -> bool {
     NEWEST_BEGUN.load(Ordering::Relaxed) > crate::host::submissions().1
 }
@@ -656,6 +657,7 @@ pub(crate) fn any_unseen() -> bool {
 /// steps-ab2, start-3 and the user's play-1125-2107) was a page fault at the
 /// first byte of a texture made that very millisecond, its title slot
 /// changed "at once" while lists sent before it read that slot by index.
+#[allow(dead_code)] // was read to hold a slot back until in-flight lists ran
 pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     if !any_unseen() {
         return None;

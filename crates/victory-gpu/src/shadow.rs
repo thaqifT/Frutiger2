@@ -1681,13 +1681,42 @@ impl Drop for InsideWide {
     }
 }
 
+/// Counts one job of a group out when it drops, however it leaves.
+///
+/// The count is what [`wide`] waits on. Held by the last statements of the
+/// closure instead, a job that unwound would leave the count up for good and
+/// the group would wait for ever - and the freeze dumps show exactly that
+/// shape: five jobs out, the submitting thread at the condvar, the title's own
+/// window still answering Windows. The work here copies and compares memory and
+/// is not expected to panic, but a group that never returns is worse than one
+/// that panics and says so, so the count is held by a guard.
+struct Done {
+    left: Arc<(Mutex<usize>, std::sync::Condvar)>,
+}
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
+        let mut n = self.left.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        if *n == 0 {
+            self.left.1.notify_all();
+        }
+    }
+}
+
 /// How long a group of jobs may go unfinished before it says so. A group that
 /// never finished used to hang the title with no line to say where; naming it
 /// turns a wedge into a measured stall the log already knows how to dump.
 const WIDE_STALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
+/// of them are done.
+///
+/// The jobs copy and compare memory and are not expected to panic, but a job
+/// that did would leave the count up if the closure decremented it itself, and
+/// the group would then wait for ever. [`Done`] holds the count instead, so a
+/// group always ends however its jobs leave.
 #[track_caller]
 fn wide(jobs: Vec<Job>) {
     let at = std::panic::Location::caller();
@@ -1710,14 +1739,12 @@ fn wide(jobs: Vec<Job>) {
             workers.there.fetch_add(1, Ordering::AcqRel);
             OUTSTANDING.fetch_add(1, Ordering::Relaxed);
             queue.push_back(Box::new(move || {
+                // Declared before `_inside` so it drops after it: the job is
+                // counted out only once it has finished, and it is counted out
+                // whether it finished or unwound.
+                let _done = Done { left };
                 let _inside = InsideWide::new();
                 job();
-                OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
             }));
         }
     }
@@ -2001,6 +2028,32 @@ mod wide_tests {
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_threads};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A job that unwinds is still counted out, so its group still finishes.
+    ///
+    /// The count used to be the closure's last statements, so a job that
+    /// panicked left it up and the group waited for ever: the freeze dumps
+    /// show exactly that, five jobs out and the submitting thread at the
+    /// condvar. A worker thread dies with the panic; the group must not.
+    #[test]
+    fn a_job_that_unwinds_still_lets_the_group_finish() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let jobs: Vec<Job> = (0..8)
+                .map(|i| {
+                    Box::new(move || {
+                        if i == 3 {
+                            panic!("a job that unwinds");
+                        }
+                    }) as Job
+                })
+                .collect();
+            wide(jobs);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the group finished although one of its jobs unwound");
+    }
 
     /// A group started from inside one of our own jobs runs its jobs here.
     ///
